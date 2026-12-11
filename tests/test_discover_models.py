@@ -13,6 +13,7 @@ from amplifier_core.llm_errors import (
     LLMTimeoutError,
     ProviderUnavailableError,
 )
+from amplifier_core.message_models import ChatRequest, Message, ToolSpec
 
 from amplifier_module_provider_chat_completions import ChatCompletionsProvider
 
@@ -46,6 +47,99 @@ def model_ids(result):
     # Existing public ModelInfo serialization must remain JSON-compatible.
     json.dumps([m.model_dump(mode="json") for m in result])
     return [m.id for m in result]
+
+
+@pytest.mark.asyncio
+async def test_gpt_6_3_is_endpoint_inventory_not_a_fabricated_model(monkeypatch):
+    monkeypatch.delenv("CHAT_COMPLETIONS_BASE_URL", raising=False)
+    responses = [wire_models("gpt-6.3-astra"), wire_models()]
+    provider = provider_for(
+        lambda request: httpx.Response(200, json=responses.pop(0)),
+        default_model="gpt-6.3-astra",
+    )
+    try:
+        result = await provider.list_models()
+        assert model_ids(result) == ["gpt-6.3-astra"]
+        # An arbitrary compatible endpoint is not evidence of OpenAI API limits.
+        assert result[0].context_window == 0
+        assert result[0].max_output_tokens == 0
+        assert result[0].capabilities == []
+        assert await provider.list_models() == []
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_gpt_6_3_explicit_chat_options_reach_sdk_http_wire(monkeypatch, streaming):
+    """New IDs need no allowlist; endpoint-specific options stay explicit."""
+    monkeypatch.delenv("CHAT_COMPLETIONS_BASE_URL", raising=False)
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if streaming:
+            chunk = {
+                "id": "chatcmpl-astra",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "gpt-6.3-astra",
+                "choices": [
+                    {"index": 0, "delta": {"content": "ready"}, "finish_reason": "stop"}
+                ],
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-astra",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-6.3-astra",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ready"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    provider = provider_for(
+        handler,
+        use_streaming=streaming,
+        extra_request_params={
+            "reasoning_effort": "max",
+            "max_completion_tokens": 32000,
+            "service_tier": "fast",
+        },
+    )
+    try:
+        response = await provider.complete(
+            ChatRequest(
+                model="gpt-6.3-astra",
+                messages=[Message(role="user", content="Check readiness")],
+                tools=[ToolSpec(name="check", parameters={"type": "object", "properties": {}})],
+            )
+        )
+        assert response.text == "ready"
+        assert len(bodies) == 1
+        body = bodies[0]
+        assert body["model"] == "gpt-6.3-astra"
+        assert body["stream"] is streaming
+        assert body["reasoning_effort"] == "max"
+        assert body["max_completion_tokens"] == 32000
+        assert body["service_tier"] == "fast"
+        assert body["tools"][0]["function"]["name"] == "check"
+        assert "max_tokens" not in body
+        assert "temperature" not in body
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio
