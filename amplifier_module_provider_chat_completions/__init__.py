@@ -75,6 +75,8 @@ _KNOWN_CONFIG_KEYS = frozenset(
         "default_model",
         "model",
         "max_tokens",
+        "max_output_tokens",
+        "context_window",
         "temperature",
         "timeout",
         "max_retries",
@@ -95,6 +97,79 @@ _KNOWN_CONFIG_KEYS = frozenset(
         "close_timeout",
     }
 )
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _extract_model_metadata(model: Any) -> dict[str, Any]:
+    """Extract explicit endpoint-reported limits and capabilities without guessing."""
+    if isinstance(model, Mapping):
+        raw: dict[str, Any] = dict(model)
+    elif hasattr(model, "model_dump") and callable(model.model_dump):
+        dumped = model.model_dump()
+        raw = dumped if isinstance(dumped, dict) else {}
+    elif hasattr(model, "__dict__"):
+        raw = dict(vars(model))
+    else:
+        raw = {}
+
+    meta = raw.get("meta") if isinstance(raw.get("meta"), Mapping) else {}
+    top_provider = (
+        raw.get("top_provider") if isinstance(raw.get("top_provider"), Mapping) else {}
+    )
+    architecture = (
+        raw.get("architecture") if isinstance(raw.get("architecture"), Mapping) else {}
+    )
+
+    context_window = (
+        _positive_int(raw.get("context_window"))
+        or _positive_int(raw.get("context_length"))
+        or _positive_int(raw.get("max_context_length"))
+        or _positive_int(raw.get("max_model_len"))
+        or _positive_int(meta.get("n_ctx"))
+        or 0
+    )
+    max_output_tokens = (
+        _positive_int(raw.get("max_output_tokens"))
+        or _positive_int(raw.get("max_completion_tokens"))
+        or _positive_int(top_provider.get("max_completion_tokens"))
+        or 0
+    )
+
+    capabilities: list[str] = []
+    input_modalities = architecture.get("input_modalities")
+    if isinstance(input_modalities, (list, tuple)) and any(
+        isinstance(m, str) and m.lower() == "image" for m in input_modalities
+    ):
+        capabilities.append("vision")
+
+    raw_caps = raw.get("capabilities")
+    if isinstance(raw_caps, Mapping):
+        if raw_caps.get("vision") is True and "vision" not in capabilities:
+            capabilities.append("vision")
+        if raw_caps.get("reasoning") is True and "reasoning" not in capabilities:
+            capabilities.append("reasoning")
+        if raw_caps.get("tools") is True and "tools" not in capabilities:
+            capabilities.append("tools")
+    elif isinstance(raw_caps, (list, tuple)):
+        lowered = {c.lower() for c in raw_caps if isinstance(c, str)}
+        if lowered & {"vision", "multimodal"} and "vision" not in capabilities:
+            capabilities.append("vision")
+        if lowered & {"reasoning", "thinking"} and "reasoning" not in capabilities:
+            capabilities.append("reasoning")
+        if (
+            lowered & {"tools", "tool_use", "function_calling"}
+            and "tools" not in capabilities
+        ):
+            capabilities.append("tools")
+
+    return {
+        "context_window": context_window,
+        "max_output_tokens": max_output_tokens,
+        "capabilities": capabilities,
+    }
 
 
 def _warn_unknown_config_keys(config: dict[str, Any]) -> None:
@@ -221,6 +296,15 @@ class ChatCompletionsProvider:
         self._max_tokens: int = self._config_int(
             self.config.get("max_tokens", 4096), 4096
         )
+        _ctx_raw = self.config.get("context_window")
+        _ctx_val = self._config_int(_ctx_raw, 0) if _ctx_raw is not None else 0
+        self._context_window: int | None = _ctx_val if _ctx_val > 0 else None
+        _max_out_raw = self.config.get("max_output_tokens")
+        _max_out_val = (
+            self._config_int(_max_out_raw, 0) if _max_out_raw is not None else 0
+        )
+        self._max_output_tokens: int | None = _max_out_val if _max_out_val > 0 else None
+        self._endpoint_model_metadata: dict[str, dict[str, Any]] = {}
         # Ceiling on how long close() will wait for the HTTP client to shut
         # down. An httpx transport with a wedged connection can leave
         # AsyncOpenAI.close() pending indefinitely; without a bound, that
@@ -1318,14 +1402,17 @@ class ChatCompletionsProvider:
         )
         return chat_response, None
 
-    def _model_info(self, model_id: str) -> ModelInfo:
-        """Annotate an endpoint-supplied model ID."""
+    def _model_info(
+        self, model_id: str, metadata: Mapping[str, Any] | None = None
+    ) -> ModelInfo:
+        """Annotate an endpoint-supplied model ID using explicit endpoint metadata."""
+        meta = metadata or {}
         return ModelInfo(
             id=model_id,
             display_name=model_id,
-            context_window=0,
-            max_output_tokens=0,
-            capabilities=[],
+            context_window=meta.get("context_window", 0),
+            max_output_tokens=meta.get("max_output_tokens", 0),
+            capabilities=list(meta.get("capabilities", [])),
         )
 
     def get_model_list_info(self) -> dict[str, Any]:
@@ -1351,17 +1438,18 @@ class ChatCompletionsProvider:
         """
         policy = self._model_filters if filters is None else ModelFilters.parse(filters)
 
-        async def _fetch() -> list[ModelInfo]:
+        async def _fetch() -> list[tuple[ModelInfo, dict[str, Any]]]:
             try:
                 page = await self.client.models.list()
-                models: list[ModelInfo] = []
+                models: list[tuple[ModelInfo, dict[str, Any]]] = []
                 while True:
                     if not isinstance(page.data, list):
                         raise ValueError("Model discovery response requires a data list")
                     for model in page.data:
                         if not isinstance(model.id, str) or not model.id.strip():
                             raise ValueError("Model discovery requires non-empty string IDs")
-                        models.append(self._model_info(model.id))
+                        meta = _extract_model_metadata(model)
+                        models.append((self._model_info(model.id, meta), meta))
                     if not hasattr(page, "has_next_page") or not page.has_next_page():
                         return models
                     page = await page.get_next_page()
@@ -1388,7 +1476,7 @@ class ChatCompletionsProvider:
                 },
             )
 
-        models = await retry_with_backoff(
+        rows = await retry_with_backoff(
             _fetch,
             config=RetryConfig(
                 max_retries=self._max_retries,
@@ -1397,8 +1485,19 @@ class ChatCompletionsProvider:
             ),
             on_retry=_on_retry,
         )
-        selected = set(policy.select([model.id for model in models]))
-        return [self._model_info(model_id) for model_id in sorted(selected)]
+        models_by_id: dict[str, ModelInfo] = {}
+        for info, meta in rows:
+            models_by_id[info.id] = info
+            if (
+                meta["context_window"]
+                or meta["max_output_tokens"]
+                or meta["capabilities"]
+            ):
+                self._endpoint_model_metadata[info.id] = meta
+            else:
+                self._endpoint_model_metadata.pop(info.id, None)
+        selected = set(policy.select(list(models_by_id)))
+        return [models_by_id[model_id] for model_id in sorted(selected)]
 
     async def complete(
         self, request: ChatRequest, **kwargs: Any
@@ -1573,19 +1672,38 @@ class ChatCompletionsProvider:
             credential environment variables, capabilities, defaults, and
             all config field declarations.
         """
+        discovered = self._endpoint_model_metadata.get(self._model, {})
+        capabilities = ["tools", "streaming", "json_mode"]
+        for cap in discovered.get("capabilities", []):
+            if cap not in capabilities:
+                capabilities.append(cap)
+        defaults: dict[str, Any] = {
+            "model": self._model,
+            "max_tokens": 4096,
+            "temperature": 0.7,
+            "timeout": None,
+        }
+        effective_context = (
+            self._context_window or discovered.get("context_window") or None
+        )
+        effective_max_output = (
+            self._max_output_tokens or discovered.get("max_output_tokens") or None
+        )
+        if effective_context:
+            defaults["context_window"] = effective_context
+            defaults["max_output_tokens"] = effective_max_output or min(
+                max(self._max_tokens, 4096), max(1024, effective_context // 4)
+            )
+        elif effective_max_output:
+            defaults["max_output_tokens"] = effective_max_output
         return ProviderInfo(
             id=self.name,
             display_name=f"OpenAI-Compatible ({self.name})"
             if self.name != "chat-completions"
             else "OpenAI-Compatible",
             credential_env_vars=["CHAT_COMPLETIONS_API_KEY"],
-            capabilities=["tools", "streaming", "json_mode"],
-            defaults={
-                "model": self._model,
-                "max_tokens": 4096,
-                "temperature": 0.7,
-                "timeout": None,
-            },
+            capabilities=capabilities,
+            defaults=defaults,
             # Wizard exposes only the fields a real user has to think about
             # the first time they add this provider: api_key, base_url.
             #

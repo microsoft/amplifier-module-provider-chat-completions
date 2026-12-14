@@ -290,3 +290,87 @@ async def test_retry_uses_existing_classification_without_fallback(monkeypatch):
     monkeypatch.setattr("asyncio.sleep", AsyncMock())
     assert model_ids(await provider.list_models()) == ["actual"]
     assert call.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_list_models_parses_llamacpp_vllm_and_openrouter_metadata(monkeypatch):
+    monkeypatch.delenv("CHAT_COMPLETIONS_BASE_URL", raising=False)
+    payload = {
+        "object": "list",
+        "data": [
+            {
+                "id": "Qwen4-35B-A3B",
+                "object": "model",
+                "owned_by": "llamacpp",
+                "architecture": {
+                    "input_modalities": ["text", "image", "video"],
+                    "output_modalities": ["text"],
+                },
+                "meta": {"n_ctx": 131072, "n_ctx_train": 1048576},
+            },
+            {
+                "id": "vllm-coder",
+                "object": "model",
+                "max_model_len": 65536,
+                "max_output_tokens": 8192,
+                "capabilities": ["reasoning", "tools"],
+            },
+            {
+                "id": "openrouter-vision",
+                "object": "model",
+                "context_length": 262144,
+                "top_provider": {"max_completion_tokens": 16384},
+                "capabilities": {"vision": True, "reasoning": False},
+            },
+            {
+                "id": "bare-model",
+                "object": "model",
+            },
+        ],
+    }
+    provider = provider_for(
+        lambda request: httpx.Response(200, json=payload),
+        default_model="Qwen4-35B-A3B",
+    )
+    try:
+        rows = {m.id: m for m in await provider.list_models()}
+        assert rows["Qwen4-35B-A3B"].context_window == 131072
+        assert rows["Qwen4-35B-A3B"].max_output_tokens == 0
+        assert rows["Qwen4-35B-A3B"].capabilities == ["vision"]
+
+        assert rows["vllm-coder"].context_window == 65536
+        assert rows["vllm-coder"].max_output_tokens == 8192
+        assert rows["vllm-coder"].capabilities == ["reasoning", "tools"]
+
+        assert rows["openrouter-vision"].context_window == 262144
+        assert rows["openrouter-vision"].max_output_tokens == 16384
+        assert rows["openrouter-vision"].capabilities == ["vision"]
+
+        assert rows["bare-model"].context_window == 0
+        assert rows["bare-model"].max_output_tokens == 0
+        assert rows["bare-model"].capabilities == []
+
+        info = provider.get_info()
+        assert info.defaults["context_window"] == 131072
+        assert info.defaults["max_output_tokens"] == 4096
+        assert "vision" in info.capabilities
+    finally:
+        await provider.close()
+
+
+def test_explicit_context_window_and_max_output_tokens_config_overrides(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        provider = ChatCompletionsProvider(
+            config={
+                "base_url": "http://127.0.0.1:8000/v1",
+                "default_model": "Qwen4-35B-A3B",
+                "context_window": 131072,
+                "max_output_tokens": 16384,
+            }
+        )
+    assert "Unknown config key" not in caplog.text
+    info = provider.get_info()
+    assert info.defaults["context_window"] == 131072
+    assert info.defaults["max_output_tokens"] == 16384
