@@ -1,0 +1,417 @@
+"""Tests for context-overflow classification and request_budget preflight."""
+
+from __future__ import annotations
+
+import inspect
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import openai
+import pytest
+from amplifier_core.llm_errors import (
+    ContextLengthError as KernelContextLengthError,
+    InvalidRequestError as KernelInvalidRequestError,
+)
+from amplifier_core.message_models import ChatRequest, ImageBlock, Message, TextBlock
+
+from amplifier_module_provider_chat_completions import ChatCompletionsProvider
+
+
+def _make_bad_request(message: str) -> openai.BadRequestError:
+    request = httpx.Request("POST", "http://127.0.0.1:8000/v1/chat/completions")
+    response = httpx.Response(400, request=request)
+    return openai.BadRequestError(message, response=response, body={"error": {"message": message}})
+
+
+@pytest.mark.parametrize(
+    "backend_message",
+    [
+        "Error code: 400 - {'error': {'message': 'request (133026 tokens) exceeds the available context size (131072 tokens), try increasing it'}}",
+        "This model's maximum context length is 32768 tokens",
+        "Input exceeds the context window for this model",
+        "Error: prompt is too long (140000 > 131072)",
+        "Error: input is too long",
+        "context_length_exceeded: too many tokens in prompt",
+    ],
+)
+def test_translate_error_classifies_context_overflow_variants(backend_message: str) -> None:
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    exc = _make_bad_request(backend_message)
+    translated = provider._translate_error(exc, image_request=False)
+    assert isinstance(translated, KernelContextLengthError)
+    assert translated.retryable is False
+
+
+def test_translate_error_image_request_context_overflow_omits_backend_details() -> None:
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    secret_url = "https://signed.example/private?sig=TOPSECRET_BASE64_PAYLOAD"
+    exc = _make_bad_request(
+        f"request (133026 tokens) exceeds the available context size (131072 tokens) for {secret_url}"
+    )
+    translated = provider._translate_error(exc, image_request=True)
+    assert isinstance(translated, KernelContextLengthError)
+    assert "exceeded context length" in str(translated).lower()
+    assert "TOPSECRET_BASE64_PAYLOAD" not in str(translated)
+    assert secret_url not in str(translated)
+
+
+def test_translate_error_ordinary_bad_request_stays_invalid_request() -> None:
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    exc = _make_bad_request("invalid json schema in tool parameter")
+    translated = provider._translate_error(exc, image_request=False)
+    assert isinstance(translated, KernelInvalidRequestError)
+
+
+def test_request_budget_configured_context_window_is_synchronous() -> None:
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 131072,
+        }
+    )
+    request = ChatRequest(messages=[Message(role="user", content="hello world")])
+    decision = provider.request_budget(request, context_estimate=500)
+    assert not inspect.isawaitable(decision)
+    assert isinstance(decision, dict)
+    assert decision["context_window_tokens"] == 131072
+    assert decision["max_output_tokens"] == 4096
+    assert decision["input_limit_tokens"] == 131072 - 4096
+    assert decision["context_token_budget"] == 500
+    assert decision["estimated_input_tokens"] >= 500
+
+
+def test_request_budget_rejects_invalid_context_estimate() -> None:
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 131072,
+        }
+    )
+    request = ChatRequest(messages=[Message(role="user", content="hello")])
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        provider.request_budget(request, context_estimate=-1)
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        provider.request_budget(request, context_estimate=True)  # type: ignore[arg-type]
+
+
+def test_request_budget_computes_compaction_target_when_over_allowance() -> None:
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 10000,
+            "max_tokens": 2000,
+        }
+    )
+    request = ChatRequest(messages=[Message(role="user", content="x " * 1000)])
+    decision = provider.request_budget(request, context_estimate=12000)
+    assert isinstance(decision, dict)
+    assert decision["input_limit_tokens"] == 8000
+    assert decision["estimated_input_tokens"] >= 12000
+    assert 0 < decision["context_token_budget"] < 8000
+
+
+@pytest.mark.asyncio
+async def test_request_budget_lazily_probes_endpoint_n_ctx_and_populates_get_info() -> None:
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    mock_client = MagicMock()
+    page = SimpleNamespace(
+        data=[
+            SimpleNamespace(
+                id="Qwen4-35B-A3B",
+                meta={"n_ctx": 131072},
+                capabilities={"vision": True},
+            )
+        ],
+        has_next_page=lambda: False,
+    )
+    mock_client.models.list = AsyncMock(return_value=page)
+    provider._client = mock_client
+
+    request = ChatRequest(messages=[Message(role="user", content="hello")])
+    pending = provider.request_budget(request, context_estimate=1000)
+    assert inspect.isawaitable(pending)
+    decision = await pending
+    assert isinstance(decision, dict)
+    assert decision["context_window_tokens"] == 131072
+    assert decision["input_limit_tokens"] == 131072 - 4096
+    assert mock_client.models.list.await_count == 1
+
+    # get_info() immediately exposes the discovered window and capability
+    info = provider.get_info()
+    assert info.defaults["context_window"] == 131072
+    assert "vision" in info.capabilities
+
+    # Subsequent calls are synchronous and do not re-probe /v1/models
+    second = provider.request_budget(request, context_estimate=1200)
+    assert not inspect.isawaitable(second)
+    assert isinstance(second, dict)
+    assert second["context_window_tokens"] == 131072
+    assert mock_client.models.list.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_request_budget_returns_none_for_images_after_probing_metadata() -> None:
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    mock_client = MagicMock()
+    page = SimpleNamespace(
+        data=[SimpleNamespace(id="Qwen4-35B-A3B", meta={"n_ctx": 131072})],
+        has_next_page=lambda: False,
+    )
+    mock_client.models.list = AsyncMock(return_value=page)
+    provider._client = mock_client
+
+    image_request = ChatRequest(
+        messages=[
+            Message(
+                role="user",
+                content=[
+                    TextBlock(text="describe this"),
+                    ImageBlock(source={"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}),
+                ],
+            )
+        ]
+    )
+    pending = provider.request_budget(image_request, context_estimate=1000)
+    assert inspect.isawaitable(pending)
+    assert await pending is None
+    # Endpoint window was still learned for get_info() / overflow recovery
+    assert provider.get_info().defaults["context_window"] == 131072
+
+
+@pytest.mark.asyncio
+async def test_request_budget_returns_none_when_probe_fails() -> None:
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    mock_client = MagicMock()
+    mock_client.models.list = AsyncMock(side_effect=RuntimeError("endpoint down"))
+    provider._client = mock_client
+
+    request = ChatRequest(messages=[Message(role="user", content="hello")])
+    pending = provider.request_budget(request, context_estimate=500)
+    assert inspect.isawaitable(pending)
+    assert await pending is None
+
+    # Failed probe is cached so subsequent calls do not stall again
+    second = provider.request_budget(request, context_estimate=500)
+    assert not inspect.isawaitable(second)
+    assert second is None
+    assert mock_client.models.list.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_complete_records_budget_calibration_from_usage() -> None:
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 131072,
+            "use_streaming": False,
+        }
+    )
+    mock_client = MagicMock()
+    mock_resp = SimpleNamespace(
+        model="Qwen4-35B-A3B",
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content="ok", tool_calls=None, reasoning_content=None),
+                finish_reason="stop",
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=200,
+            completion_tokens=10,
+            total_tokens=210,
+            prompt_tokens_details=None,
+        ),
+        model_dump=lambda: {},
+    )
+    mock_client.chat.completions.create = AsyncMock(return_value=mock_resp)
+    provider._client = mock_client
+
+    request = ChatRequest(messages=[Message(role="user", content="hello " * 40)])
+    await provider.complete(request)
+    assert "Qwen4-35B-A3B" in provider._budget_calibration
+    decision = provider.request_budget(request, context_estimate=50)
+    assert isinstance(decision, dict)
+    assert decision["estimated_input_tokens"] >= 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_streaming", [False, True])
+async def test_request_budget_matches_wire_output_caps_in_both_modes(use_streaming: bool) -> None:
+    """extra_request_params and request.max_output_tokens agree between preflight and wire."""
+    captured: list[dict] = []
+
+    async def _fake_create(**kwargs):
+        captured.append(dict(kwargs))
+        if use_streaming:
+            async def _gen():
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+                )
+            return _gen()
+        return SimpleNamespace(
+            model="Qwen4-35B-A3B",
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None, reasoning_content=None), finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12, prompt_tokens_details=None),
+            model_dump=lambda: {},
+        )
+
+    # Case 1: extra_request_params.max_completion_tokens governs both budget and wire
+    provider_extra = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 32768,
+            "use_streaming": use_streaming,
+            "extra_request_params": {"max_completion_tokens": 32000},
+        }
+    )
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock(side_effect=_fake_create)
+    provider_extra._client = mock_client
+
+    req = ChatRequest(messages=[Message(role="user", content="hi")], max_output_tokens=2048)
+    decision = provider_extra.request_budget(req, context_estimate=100)
+    assert isinstance(decision, dict)
+    assert decision["max_output_tokens"] == 32000
+    assert decision["input_limit_tokens"] == 768
+    await provider_extra.complete(req)
+    assert captured[-1]["max_completion_tokens"] == 32000
+    assert "max_tokens" not in captured[-1]
+
+    # Case 2: request.max_output_tokens governs both budget and wire when extra_request_params unset
+    provider_req = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 32768,
+            "use_streaming": use_streaming,
+        }
+    )
+    provider_req._client = mock_client
+    decision_req = provider_req.request_budget(req, context_estimate=100)
+    assert isinstance(decision_req, dict)
+    assert decision_req["max_output_tokens"] == 2048
+    assert decision_req["input_limit_tokens"] == 32768 - 2048
+    await provider_req.complete(req)
+    assert captured[-1]["max_tokens"] == 2048
+    assert "max_completion_tokens" not in captured[-1]
+
+    # Case 3: request_options / complete kwargs override request.max_output_tokens in both preflight and wire
+    decision_opt = provider_req.request_budget(
+        req, context_estimate=100, request_options={"max_output_tokens": 1500}
+    )
+    assert isinstance(decision_opt, dict)
+    assert decision_opt["max_output_tokens"] == 1500
+    assert decision_opt["input_limit_tokens"] == 32768 - 1500
+    await provider_req.complete(req, max_output_tokens=1500)
+    assert captured[-1]["max_tokens"] == 1500
+    assert "max_completion_tokens" not in captured[-1]
+
+
+def test_request_budget_equal_context_and_output_ceiling_does_not_reject_trivial_request() -> None:
+    # Default reserve when endpoint advertises max_output_tokens == context_window
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "local-8k",
+            "context_window": 8192,
+            "max_output_tokens": 8192,
+        }
+    )
+    req = ChatRequest(messages=[Message(role="user", content="hello")])
+    decision = provider.request_budget(req, context_estimate=50)
+    assert isinstance(decision, dict)
+    assert decision["max_output_tokens"] == 2048
+    assert decision["input_limit_tokens"] == 6144
+
+    # Configured max_tokens=1024 is honored even when max_output_ceiling == context_window
+    provider_cfg = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "local-8k",
+            "context_window": 8192,
+            "max_output_tokens": 8192,
+            "max_tokens": 1024,
+        }
+    )
+    decision_cfg = provider_cfg.request_budget(req, context_estimate=50)
+    assert isinstance(decision_cfg, dict)
+    assert decision_cfg["max_output_tokens"] == 1024
+    assert decision_cfg["input_limit_tokens"] == 7168
+
+
+def test_request_budget_rejects_zero_and_negative_output_caps() -> None:
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 131072,
+        }
+    )
+    req = ChatRequest(messages=[Message(role="user", content="hello")])
+    for bad in (0, -1, True):
+        with pytest.raises(KernelContextLengthError, match="positive integer"):
+            provider.request_budget(req, context_estimate=50, request_options={"max_output_tokens": bad})
+
+
+@pytest.mark.asyncio
+async def test_request_budget_concurrent_probe_and_cancellation() -> None:
+    import asyncio
+
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    gate = asyncio.Event()
+    calls = 0
+
+    async def _slow_list():
+        nonlocal calls
+        calls += 1
+        await gate.wait()
+        return SimpleNamespace(
+            data=[SimpleNamespace(id="Qwen4-35B-A3B", meta={"n_ctx": 65536})],
+            has_next_page=lambda: False,
+        )
+
+    mock_client = MagicMock()
+    mock_client.models.list = AsyncMock(side_effect=_slow_list)
+    provider._client = mock_client
+
+    req = ChatRequest(messages=[Message(role="user", content="hello")])
+
+    # First caller gets cancelled while probing: must NOT permanently suppress probing
+    task_cancelled = asyncio.create_task(provider.request_budget(req, context_estimate=100))
+    await asyncio.sleep(0)
+    task_cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_cancelled
+    assert provider._endpoint_metadata_probed is False
+
+    # Two concurrent callers share one probe and both receive the discovered budget
+    t1 = asyncio.create_task(provider.request_budget(req, context_estimate=100))
+    t2 = asyncio.create_task(provider.request_budget(req, context_estimate=100))
+    await asyncio.sleep(0)
+    gate.set()
+    d1, d2 = await asyncio.gather(t1, t2)
+    assert isinstance(d1, dict) and d1["context_window_tokens"] == 65536
+    assert isinstance(d2, dict) and d2["context_window_tokens"] == 65536
+    # 1 cancelled attempt + 1 shared probe = 2 total list calls
+    assert calls == 2
