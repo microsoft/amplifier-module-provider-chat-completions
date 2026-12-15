@@ -8,11 +8,12 @@ import asyncio
 import difflib
 import json
 import logging
+import math
 import os
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from decimal import Decimal
 from typing import Any
 
@@ -63,6 +64,23 @@ __all__ = ["mount", "ChatCompletionsProvider", "ChatCompletionsChatResponse"]
 __amplifier_module_type__ = "provider"
 
 logger = logging.getLogger(__name__)
+
+# Substrings indicating a context-window overflow across OpenAI-compatible
+# backends (OpenAI, llama.cpp, vLLM, SGLang, Ollama, LM Studio, OpenRouter).
+_CONTEXT_OVERFLOW_MESSAGE_MARKERS: tuple[str, ...] = (
+    "context length",
+    "too many tokens",
+    "maximum context",
+    "exceeds the context window",
+    "exceeds the available context size",
+    "exceeds the context size",
+    "exceeds context size",
+    "exceeds available context",
+    "context_length_exceeded",
+    "max_context_length",
+    "prompt is too long",
+    "input is too long",
+)
 
 # Config keys this provider actively reads. `priority` is read by the
 # orchestrator's provider-selection logic AND by this module itself
@@ -305,6 +323,8 @@ class ChatCompletionsProvider:
         )
         self._max_output_tokens: int | None = _max_out_val if _max_out_val > 0 else None
         self._endpoint_model_metadata: dict[str, dict[str, Any]] = {}
+        self._endpoint_metadata_probed: bool = False
+        self._budget_calibration: dict[str, tuple[float, int, int]] = {}
         # Ceiling on how long close() will wait for the HTTP client to shut
         # down. An httpx transport with a wedged connection can leave
         # AsyncOpenAI.close() pending indefinitely; without a bound, that
@@ -460,9 +480,14 @@ class ChatCompletionsProvider:
             )
         elif isinstance(exc, openai.BadRequestError):
             msg = str(exc).lower()
-            if "context length" in msg or "too many tokens" in msg:
+            if any(marker in msg for marker in _CONTEXT_OVERFLOW_MESSAGE_MARKERS):
+                context_message = (
+                    "Chat Completions request exceeded context length (backend details omitted)"
+                    if image_request
+                    else message
+                )
                 err = KernelContextLengthError(
-                    message,
+                    context_message,
                     provider=provider,
                     model=model,
                     retryable=False,
@@ -1499,6 +1524,254 @@ class ChatCompletionsProvider:
         selected = set(policy.select(list(models_by_id)))
         return [models_by_id[model_id] for model_id in sorted(selected)]
 
+    def _effective_model_limits(
+        self, model: str
+    ) -> tuple[int | None, int | None, int]:
+        """Return (context_window, max_output_ceiling, default_output_tokens)."""
+        discovered = self._endpoint_model_metadata.get(model, {})
+        context_window = (
+            self._context_window or discovered.get("context_window") or None
+        )
+        max_output_ceiling = (
+            self._max_output_tokens or discovered.get("max_output_tokens") or None
+        )
+        if max_output_ceiling:
+            default_output = max_output_ceiling
+        elif "max_tokens" in self.config:
+            default_output = self._max_tokens
+        elif context_window:
+            default_output = min(
+                max(self._max_tokens, 4096), max(1024, context_window // 4)
+            )
+        else:
+            default_output = self._max_tokens
+        return context_window, max_output_ceiling, default_output
+
+    async def _ensure_endpoint_metadata(self, model: str) -> None:
+        """Lazily probe /v1/models once when context_window is not yet known."""
+        if (
+            self._context_window is not None
+            or self._endpoint_model_metadata.get(model, {}).get("context_window")
+            or self._endpoint_metadata_probed
+            or not self._base_url
+        ):
+            return
+        self._endpoint_metadata_probed = True
+        probe_timeout = (
+            min(self._timeout, 5.0) if self._timeout is not None else 5.0
+        )
+        try:
+            async with asyncio.timeout(probe_timeout):
+                page = await self.client.models.list()
+                while True:
+                    data = getattr(page, "data", None)
+                    if not isinstance(data, list):
+                        break
+                    for item in data:
+                        item_id = getattr(item, "id", None)
+                        if not isinstance(item_id, str) or not item_id.strip():
+                            continue
+                        meta = _extract_model_metadata(item)
+                        if (
+                            meta["context_window"]
+                            or meta["max_output_tokens"]
+                            or meta["capabilities"]
+                        ):
+                            self._endpoint_model_metadata[item_id] = meta
+                    if not hasattr(page, "has_next_page") or not page.has_next_page():
+                        break
+                    page = await page.get_next_page()
+        except Exception:
+            logger.debug(
+                "[PROVIDER] %s: skipped lazy /v1/models metadata probe",
+                self.name,
+                exc_info=True,
+            )
+
+    @staticmethod
+    def _serialized_budget_bytes(
+        wire_messages: list[dict[str, Any]],
+        wire_tools: list[dict[str, Any]] | None,
+    ) -> int:
+        payload: dict[str, Any] = {"messages": wire_messages}
+        if wire_tools:
+            payload["tools"] = wire_tools
+        return len(
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+
+    def _estimate_input_tokens(
+        self,
+        model: str,
+        serialized_bytes: int,
+        *,
+        context_estimate: int,
+    ) -> int:
+        calibration = self._budget_calibration.get(model)
+        if calibration is None:
+            return max(context_estimate, math.ceil(serialized_bytes / 4.0))
+        ratio, previous_bytes, previous_input = calibration
+        estimated = math.ceil(serialized_bytes * max(ratio, 0.25) * 1.10)
+        if serialized_bytes > previous_bytes:
+            delta_rate = max(ratio * 1.10, 0.55)
+            estimated = max(
+                estimated,
+                previous_input
+                + math.ceil((serialized_bytes - previous_bytes) * delta_rate),
+            )
+        return max(0, int(estimated))
+
+    def _record_budget_calibration(
+        self,
+        model: str,
+        wire_messages: list[dict[str, Any]],
+        wire_tools: list[dict[str, Any]] | None,
+        response: ChatCompletionsChatResponse,
+        *,
+        image_request: bool,
+    ) -> None:
+        if image_request or response.usage is None:
+            return
+        input_tokens = getattr(response.usage, "input_tokens", None)
+        if type(input_tokens) is not int or input_tokens <= 0:
+            return
+        serialized_bytes = self._serialized_budget_bytes(wire_messages, wire_tools)
+        if serialized_bytes <= 0:
+            return
+        ratio = max(0.1, min(2.0, input_tokens / serialized_bytes))
+        self._budget_calibration[model] = (ratio, serialized_bytes, input_tokens)
+
+    def _resolve_output_reserve(
+        self,
+        request: ChatRequest,
+        options: Mapping[str, Any],
+        default_output: int,
+    ) -> int:
+        for candidate in (
+            options.get("max_output_tokens"),
+            options.get("max_tokens"),
+            getattr(request, "max_output_tokens", None),
+            getattr(request, "max_tokens", None),
+        ):
+            if candidate is not None:
+                if isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 0:
+                    raise KernelContextLengthError(
+                        "Chat Completions request budget requires a nonnegative integer max_tokens.",
+                        provider=self.name,
+                    )
+                return candidate
+        return default_output
+
+    def _build_budget_decision(
+        self,
+        request: ChatRequest,
+        *,
+        model: str,
+        context_estimate: int,
+        options: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        context_window, max_output_ceiling, default_output = (
+            self._effective_model_limits(model)
+        )
+        if context_window is None:
+            return None
+        if contains_images(request.messages):
+            # Do not fabricate image token counts when no native token counter
+            # is available; endpoint overflow errors still classify cleanly.
+            return None
+        output_reserve = self._resolve_output_reserve(request, options, default_output)
+        if max_output_ceiling and output_reserve > max_output_ceiling:
+            raise KernelContextLengthError(
+                f"Chat Completions max_output_tokens={output_reserve} exceeds "
+                f"the model output ceiling ({max_output_ceiling}, model={model}).",
+                provider=self.name,
+                model=model,
+                retryable=False,
+            )
+        allowance = context_window - output_reserve
+        if allowance <= 0:
+            raise KernelContextLengthError(
+                "Chat Completions request has no input allowance after its output "
+                f"reserve (model={model}, context={context_window}, output={output_reserve}).",
+                provider=self.name,
+                model=model,
+                retryable=False,
+            )
+        wire_messages = self._convert_messages_to_wire(list(request.messages))
+        wire_tools = (
+            self._convert_tools_to_wire(request.tools) if request.tools else None
+        )
+        serialized_bytes = self._serialized_budget_bytes(wire_messages, wire_tools)
+        estimated = self._estimate_input_tokens(
+            model, serialized_bytes, context_estimate=context_estimate
+        )
+        if estimated <= allowance:
+            target = context_estimate
+        elif context_estimate <= 0:
+            target = 0
+        else:
+            target = min(
+                context_estimate - 1,
+                max(1, math.floor(context_estimate * allowance / estimated) - 1),
+            )
+        return {
+            "estimated_input_tokens": max(0, int(estimated)),
+            "input_limit_tokens": int(allowance),
+            "max_output_tokens": int(output_reserve),
+            "context_token_budget": max(0, int(target)),
+            "context_window_tokens": int(context_window),
+        }
+
+    def request_budget(
+        self,
+        request: ChatRequest,
+        *,
+        context_estimate: int,
+        request_options: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | Awaitable[dict[str, Any] | None] | None:
+        """Return a preflight input budget decision when the model window is known.
+
+        Returns synchronously once configured or endpoint-discovered limits are
+        available; otherwise lazily probes ``/v1/models`` once via an awaitable
+        without mutating conversation state or inventing unknown limits.
+        """
+        if isinstance(context_estimate, bool) or not isinstance(context_estimate, int):
+            raise ValueError("context_estimate must be a nonnegative integer")
+        if context_estimate < 0:
+            raise ValueError("context_estimate must be a nonnegative integer")
+
+        options: dict[str, Any] = dict(request_options or {})
+        options.update(kwargs)
+        model = str(options.get("model") or request.model or self._model)
+
+        context_window, _, _ = self._effective_model_limits(model)
+        if (
+            context_window is None
+            and not self._endpoint_metadata_probed
+            and self._base_url
+        ):
+
+            async def _probe_and_decide() -> dict[str, Any] | None:
+                await self._ensure_endpoint_metadata(model)
+                return self._build_budget_decision(
+                    request,
+                    model=model,
+                    context_estimate=context_estimate,
+                    options=options,
+                )
+
+            return _probe_and_decide()
+
+        return self._build_budget_decision(
+            request,
+            model=model,
+            context_estimate=context_estimate,
+            options=options,
+        )
+
     async def complete(
         self, request: ChatRequest, **kwargs: Any
     ) -> ChatCompletionsChatResponse:
@@ -1609,6 +1882,13 @@ class ChatCompletionsProvider:
                 raise kernel_error from exc
 
             duration_ms = (time.monotonic() - start_time) * 1000
+            self._record_budget_calibration(
+                request.model or self._model,
+                wire_messages,
+                wire_tools,
+                chat_response,
+                image_request=image_request,
+            )
             usage_dict: dict[str, Any] = {}
             if chat_response.usage:
                 usage_dict = {
