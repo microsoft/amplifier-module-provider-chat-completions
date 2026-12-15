@@ -324,6 +324,7 @@ class ChatCompletionsProvider:
         self._max_output_tokens: int | None = _max_out_val if _max_out_val > 0 else None
         self._endpoint_model_metadata: dict[str, dict[str, Any]] = {}
         self._endpoint_metadata_probed: bool = False
+        self._endpoint_metadata_lock: asyncio.Lock | None = None
         self._budget_calibration: dict[str, tuple[float, int, int]] = {}
         # Ceiling on how long close() will wait for the HTTP client to shut
         # down. An httpx transport with a wedged connection can leave
@@ -1113,6 +1114,9 @@ class ChatCompletionsProvider:
             params["seed"] = self._seed
         if wire_tools and self._parallel_tool_calls is not None:
             params["parallel_tool_calls"] = self._parallel_tool_calls
+        req_max_tokens = self._request_output_cap(request)
+        if req_max_tokens is not None:
+            params["max_tokens"] = req_max_tokens
         if self._extra_request_params:
             params.update(self._extra_request_params)
 
@@ -1171,6 +1175,9 @@ class ChatCompletionsProvider:
             params["seed"] = self._seed
         if wire_tools and self._parallel_tool_calls is not None:
             params["parallel_tool_calls"] = self._parallel_tool_calls
+        req_max_tokens = self._request_output_cap(request)
+        if req_max_tokens is not None:
+            params["max_tokens"] = req_max_tokens
         if self._extra_request_params:
             params.update(self._extra_request_params)
 
@@ -1535,16 +1542,24 @@ class ChatCompletionsProvider:
         max_output_ceiling = (
             self._max_output_tokens or discovered.get("max_output_tokens") or None
         )
-        if max_output_ceiling:
-            default_output = max_output_ceiling
-        elif "max_tokens" in self.config:
-            default_output = self._max_tokens
+        if "max_tokens" in self.config:
+            base_default = self._max_tokens
         elif context_window:
-            default_output = min(
-                max(self._max_tokens, 4096), max(1024, context_window // 4)
+            base_default = min(
+                max(self._max_tokens, 4096), max(1, context_window // 4)
             )
         else:
-            default_output = self._max_tokens
+            base_default = self._max_tokens
+        if max_output_ceiling:
+            default_output = min(base_default, max_output_ceiling)
+        else:
+            default_output = base_default
+        if (
+            context_window
+            and "max_tokens" not in self.config
+            and default_output >= context_window
+        ):
+            default_output = max(1, context_window // 4)
         return context_window, max_output_ceiling, default_output
 
     async def _ensure_endpoint_metadata(self, model: str) -> None:
@@ -1556,37 +1571,51 @@ class ChatCompletionsProvider:
             or not self._base_url
         ):
             return
-        self._endpoint_metadata_probed = True
-        probe_timeout = (
-            min(self._timeout, 5.0) if self._timeout is not None else 5.0
-        )
-        try:
-            async with asyncio.timeout(probe_timeout):
-                page = await self.client.models.list()
-                while True:
-                    data = getattr(page, "data", None)
-                    if not isinstance(data, list):
-                        break
-                    for item in data:
-                        item_id = getattr(item, "id", None)
-                        if not isinstance(item_id, str) or not item_id.strip():
-                            continue
-                        meta = _extract_model_metadata(item)
-                        if (
-                            meta["context_window"]
-                            or meta["max_output_tokens"]
-                            or meta["capabilities"]
-                        ):
-                            self._endpoint_model_metadata[item_id] = meta
-                    if not hasattr(page, "has_next_page") or not page.has_next_page():
-                        break
-                    page = await page.get_next_page()
-        except Exception:
-            logger.debug(
-                "[PROVIDER] %s: skipped lazy /v1/models metadata probe",
-                self.name,
-                exc_info=True,
+        if self._endpoint_metadata_lock is None:
+            self._endpoint_metadata_lock = asyncio.Lock()
+        async with self._endpoint_metadata_lock:
+            if (
+                self._context_window is not None
+                or self._endpoint_model_metadata.get(model, {}).get("context_window")
+                or self._endpoint_metadata_probed
+                or not self._base_url
+            ):
+                return
+            probe_timeout = (
+                min(self._timeout, 5.0) if self._timeout is not None else 5.0
             )
+            try:
+                async with asyncio.timeout(probe_timeout):
+                    page = await self.client.models.list()
+                    while True:
+                        data = getattr(page, "data", None)
+                        if not isinstance(data, list):
+                            break
+                        for item in data:
+                            item_id = getattr(item, "id", None)
+                            if not isinstance(item_id, str) or not item_id.strip():
+                                continue
+                            meta = _extract_model_metadata(item)
+                            if (
+                                meta["context_window"]
+                                or meta["max_output_tokens"]
+                                or meta["capabilities"]
+                            ):
+                                self._endpoint_model_metadata[item_id] = meta
+                        if not hasattr(page, "has_next_page") or not page.has_next_page():
+                            break
+                        page = await page.get_next_page()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._endpoint_metadata_probed = True
+                logger.debug(
+                    "[PROVIDER] %s: skipped lazy /v1/models metadata probe (%s)",
+                    self.name,
+                    type(exc).__name__,
+                )
+            else:
+                self._endpoint_metadata_probed = True
 
     @staticmethod
     def _serialized_budget_bytes(
@@ -1643,26 +1672,52 @@ class ChatCompletionsProvider:
         ratio = max(0.1, min(2.0, input_tokens / serialized_bytes))
         self._budget_calibration[model] = (ratio, serialized_bytes, input_tokens)
 
+    @staticmethod
+    def _request_output_cap(request: ChatRequest) -> Any:
+        for candidate in (
+            getattr(request, "max_output_tokens", None),
+            getattr(request, "max_tokens", None),
+        ):
+            if candidate is not None:
+                return candidate
+        return None
+
     def _resolve_output_reserve(
         self,
         request: ChatRequest,
         options: Mapping[str, Any],
         default_output: int,
     ) -> int:
-        for candidate in (
+        # Match actual dispatch precedence: extra_request_params overrides
+        # request-level output caps because it is merged last into params.
+        extra = self._extra_request_params or {}
+        candidates: list[Any] = [
+            extra.get("max_completion_tokens"),
+            extra.get("max_tokens"),
             options.get("max_output_tokens"),
             options.get("max_tokens"),
             getattr(request, "max_output_tokens", None),
             getattr(request, "max_tokens", None),
-        ):
+            default_output,
+        ]
+        for candidate in candidates:
             if candidate is not None:
-                if isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 0:
+                if (
+                    isinstance(candidate, bool)
+                    or not isinstance(candidate, int)
+                    or candidate <= 0
+                ):
                     raise KernelContextLengthError(
-                        "Chat Completions request budget requires a nonnegative integer max_tokens.",
+                        "Chat Completions request budget requires a positive integer max_tokens.",
                         provider=self.name,
+                        retryable=False,
                     )
                 return candidate
-        return default_output
+        raise KernelContextLengthError(
+            "Chat Completions request budget requires a positive integer max_tokens.",
+            provider=self.name,
+            retryable=False,
+        )
 
     def _build_budget_decision(
         self,
@@ -1745,7 +1800,7 @@ class ChatCompletionsProvider:
 
         options: dict[str, Any] = dict(request_options or {})
         options.update(kwargs)
-        model = str(options.get("model") or request.model or self._model)
+        model = str(request.model or options.get("model") or self._model)
 
         context_window, _, _ = self._effective_model_limits(model)
         if (
