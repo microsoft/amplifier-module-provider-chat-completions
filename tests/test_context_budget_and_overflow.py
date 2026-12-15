@@ -294,6 +294,7 @@ async def test_request_budget_matches_wire_output_caps_in_both_modes(use_streami
     assert decision["input_limit_tokens"] == 768
     await provider_extra.complete(req)
     assert captured[-1]["max_completion_tokens"] == 32000
+    assert "max_tokens" not in captured[-1]
 
     # Case 2: request.max_output_tokens governs both budget and wire when extra_request_params unset
     provider_req = ChatCompletionsProvider(
@@ -311,6 +312,18 @@ async def test_request_budget_matches_wire_output_caps_in_both_modes(use_streami
     assert decision_req["input_limit_tokens"] == 32768 - 2048
     await provider_req.complete(req)
     assert captured[-1]["max_tokens"] == 2048
+    assert "max_completion_tokens" not in captured[-1]
+
+    # Case 3: request_options / complete kwargs override request.max_output_tokens in both preflight and wire
+    decision_opt = provider_req.request_budget(
+        req, context_estimate=100, request_options={"max_output_tokens": 1500}
+    )
+    assert isinstance(decision_opt, dict)
+    assert decision_opt["max_output_tokens"] == 1500
+    assert decision_opt["input_limit_tokens"] == 32768 - 1500
+    await provider_req.complete(req, max_output_tokens=1500)
+    assert captured[-1]["max_tokens"] == 1500
+    assert "max_completion_tokens" not in captured[-1]
 
 
 def test_request_budget_equal_context_and_output_ceiling_does_not_reject_trivial_request() -> None:

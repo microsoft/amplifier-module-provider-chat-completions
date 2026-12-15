@@ -1087,6 +1087,7 @@ class ChatCompletionsProvider:
         wire_messages: list[dict[str, Any]],
         wire_tools: list[dict[str, Any]] | None,
         request: "ChatRequest",
+        request_options: Mapping[str, Any] | None = None,
     ) -> "tuple[ChatCompletionsChatResponse, Any]":
         """Execute a non-streaming chat completion and return a ChatCompletionsChatResponse.
 
@@ -1114,11 +1115,11 @@ class ChatCompletionsProvider:
             params["seed"] = self._seed
         if wire_tools and self._parallel_tool_calls is not None:
             params["parallel_tool_calls"] = self._parallel_tool_calls
-        req_max_tokens = self._request_output_cap(request)
-        if req_max_tokens is not None:
-            params["max_tokens"] = req_max_tokens
         if self._extra_request_params:
             params.update(self._extra_request_params)
+        cap_field, cap_value = self._resolve_wire_output_cap(request, request_options)
+        if cap_field is not None and cap_field not in params:
+            params[cap_field] = cap_value
 
         params.setdefault("timeout", self._sdk_timeout)
         response = await self.client.chat.completions.create(**params)
@@ -1129,6 +1130,7 @@ class ChatCompletionsProvider:
         wire_messages: list[dict[str, Any]],
         wire_tools: list[dict[str, Any]] | None,
         request: "ChatRequest",
+        request_options: Mapping[str, Any] | None = None,
     ) -> "tuple[ChatCompletionsChatResponse, None]":
         """Execute a streaming chat completion and accumulate chunks into a ChatCompletionsChatResponse.
 
@@ -1175,11 +1177,11 @@ class ChatCompletionsProvider:
             params["seed"] = self._seed
         if wire_tools and self._parallel_tool_calls is not None:
             params["parallel_tool_calls"] = self._parallel_tool_calls
-        req_max_tokens = self._request_output_cap(request)
-        if req_max_tokens is not None:
-            params["max_tokens"] = req_max_tokens
         if self._extra_request_params:
             params.update(self._extra_request_params)
+        cap_field, cap_value = self._resolve_wire_output_cap(request, request_options)
+        if cap_field is not None and cap_field not in params:
+            params[cap_field] = cap_value
 
         params.setdefault("timeout", self._sdk_timeout)
         stream = await self.client.chat.completions.create(**params)
@@ -1672,15 +1674,27 @@ class ChatCompletionsProvider:
         ratio = max(0.1, min(2.0, input_tokens / serialized_bytes))
         self._budget_calibration[model] = (ratio, serialized_bytes, input_tokens)
 
-    @staticmethod
-    def _request_output_cap(request: ChatRequest) -> Any:
+    def _resolve_wire_output_cap(
+        self,
+        request: ChatRequest,
+        options: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, Any]:
+        """Resolve the single effective wire output-cap field and value."""
+        extra = self._extra_request_params or {}
+        if extra.get("max_completion_tokens") is not None:
+            return "max_completion_tokens", extra["max_completion_tokens"]
+        if extra.get("max_tokens") is not None:
+            return "max_tokens", extra["max_tokens"]
+        opts = options or {}
         for candidate in (
+            opts.get("max_output_tokens"),
+            opts.get("max_tokens"),
             getattr(request, "max_output_tokens", None),
             getattr(request, "max_tokens", None),
         ):
             if candidate is not None:
-                return candidate
-        return None
+                return "max_tokens", candidate
+        return None, None
 
     def _resolve_output_reserve(
         self,
@@ -1688,36 +1702,20 @@ class ChatCompletionsProvider:
         options: Mapping[str, Any],
         default_output: int,
     ) -> int:
-        # Match actual dispatch precedence: extra_request_params overrides
-        # request-level output caps because it is merged last into params.
-        extra = self._extra_request_params or {}
-        candidates: list[Any] = [
-            extra.get("max_completion_tokens"),
-            extra.get("max_tokens"),
-            options.get("max_output_tokens"),
-            options.get("max_tokens"),
-            getattr(request, "max_output_tokens", None),
-            getattr(request, "max_tokens", None),
-            default_output,
-        ]
-        for candidate in candidates:
-            if candidate is not None:
-                if (
-                    isinstance(candidate, bool)
-                    or not isinstance(candidate, int)
-                    or candidate <= 0
-                ):
-                    raise KernelContextLengthError(
-                        "Chat Completions request budget requires a positive integer max_tokens.",
-                        provider=self.name,
-                        retryable=False,
-                    )
-                return candidate
-        raise KernelContextLengthError(
-            "Chat Completions request budget requires a positive integer max_tokens.",
-            provider=self.name,
-            retryable=False,
-        )
+        # Match actual dispatch precedence via the single shared wire-cap helper.
+        _, wire_cap = self._resolve_wire_output_cap(request, options)
+        candidate = wire_cap if wire_cap is not None else default_output
+        if (
+            isinstance(candidate, bool)
+            or not isinstance(candidate, int)
+            or candidate <= 0
+        ):
+            raise KernelContextLengthError(
+                "Chat Completions request budget requires a positive integer max_tokens.",
+                provider=self.name,
+                retryable=False,
+            )
+        return candidate
 
     def _build_budget_decision(
         self,
@@ -1911,14 +1909,14 @@ class ChatCompletionsProvider:
                             chat_response,
                             raw_api_response,
                         ) = await self._complete_streaming(
-                            wire_messages, wire_tools, request
+                            wire_messages, wire_tools, request, request_options=kwargs
                         )
                     else:
                         (
                             chat_response,
                             raw_api_response,
                         ) = await self._complete_non_streaming(
-                            wire_messages, wire_tools, request
+                            wire_messages, wire_tools, request, request_options=kwargs
                         )
             except Exception as exc:
                 duration_ms = (time.monotonic() - start_time) * 1000
