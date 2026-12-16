@@ -1620,11 +1620,46 @@ class ChatCompletionsProvider:
                 self._endpoint_metadata_probed = True
 
     @staticmethod
+    def _strip_image_payloads_for_budget(
+        wire_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Return a non-mutating copy of wire_messages with image data URIs omitted.
+
+        Base64 image strings can be megabytes long and are tokenized as vision
+        patches rather than UTF-8 text; excluding them keeps text+tool byte
+        estimation honest without fabricating image token counts.
+        """
+        stripped: list[dict[str, Any]] = []
+        for msg in wire_messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                new_parts: list[Any] = []
+                changed = False
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "image_url"
+                        and "image_url" in part
+                    ):
+                        new_parts.append({"type": "image_url"})
+                        changed = True
+                    else:
+                        new_parts.append(part)
+                if changed:
+                    msg = {**msg, "content": new_parts}
+            stripped.append(msg)
+        return stripped
+
+    @staticmethod
     def _serialized_budget_bytes(
         wire_messages: list[dict[str, Any]],
         wire_tools: list[dict[str, Any]] | None,
     ) -> int:
-        payload: dict[str, Any] = {"messages": wire_messages}
+        payload: dict[str, Any] = {
+            "messages": ChatCompletionsProvider._strip_image_payloads_for_budget(
+                wire_messages
+            )
+        }
         if wire_tools:
             payload["tools"] = wire_tools
         return len(
@@ -1642,7 +1677,10 @@ class ChatCompletionsProvider:
     ) -> int:
         calibration = self._budget_calibration.get(model)
         if calibration is None:
-            return max(context_estimate, math.ceil(serialized_bytes / 4.0))
+            # Agentic requests carry dense JSON tool schemas, paths, and code
+            # (~3.0-3.3 bytes/token), so bytes/4.0 can severely underestimate on
+            # turn 1 before real prompt_tokens usage calibrates the ratio.
+            return max(context_estimate, math.ceil(serialized_bytes / 3.0))
         ratio, previous_bytes, previous_input = calibration
         estimated = math.ceil(serialized_bytes * max(ratio, 0.25) * 1.10)
         if serialized_bytes > previous_bytes:
@@ -1729,10 +1767,6 @@ class ChatCompletionsProvider:
             self._effective_model_limits(model)
         )
         if context_window is None:
-            return None
-        if contains_images(request.messages):
-            # Do not fabricate image token counts when no native token counter
-            # is available; endpoint overflow errors still classify cleanly.
             return None
         output_reserve = self._resolve_output_reserve(request, options, default_output)
         if max_output_ceiling and output_reserve > max_output_ceiling:
