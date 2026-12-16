@@ -327,6 +327,7 @@ class ChatCompletionsProvider:
         self._endpoint_metadata_lock: asyncio.Lock | None = None
         self._tokenize_mode: str | None = None
         self._tokenize_lock: asyncio.Lock | None = None
+        self._apply_template_supports_tools: bool = True
         self._budget_calibration: dict[str, tuple[float, int, int]] = {}
         # Ceiling on how long close() will wait for the HTTP client to shut
         # down. An httpx transport with a wedged connection can leave
@@ -1730,13 +1731,24 @@ class ChatCompletionsProvider:
             async with asyncio.timeout(count_timeout):
                 if mode == "llamacpp":
                     tmpl_payload: dict[str, Any] = {"messages": wire_messages}
-                    if wire_tools:
+                    sent_tools = bool(wire_tools and self._apply_template_supports_tools)
+                    if sent_tools:
                         tmpl_payload["tools"] = wire_tools
                     tmpl_resp = await http_client.post(
                         f"{origin}/apply-template",
                         json=tmpl_payload,
                         headers=headers,
                     )
+                    if tmpl_resp.status_code != 200 and sent_tools:
+                        # llama.cpp without --jinja rejects tools on /apply-template;
+                        # cache that limitation and retry once without tools so we never
+                        # repeat a failing POST on every budget call.
+                        self._apply_template_supports_tools = False
+                        tmpl_resp = await http_client.post(
+                            f"{origin}/apply-template",
+                            json={"messages": wire_messages},
+                            headers=headers,
+                        )
                     if tmpl_resp.status_code != 200:
                         return None
                     tmpl_data = tmpl_resp.json()
@@ -2056,15 +2068,24 @@ class ChatCompletionsProvider:
             and not self._endpoint_metadata_probed
             and bool(self._base_url)
         )
+        # If list_models() already populated endpoint metadata before the first
+        # request_budget() call, still run the one-time /tokenize capability probe.
+        needs_tokenize_probe = (
+            self._tokenize_mode is None
+            and bool(self._endpoint_model_metadata)
+            and bool(self._base_url)
+        )
         can_tokenize = (
             self._tokenize_mode in {"llamacpp", "vllm_chat"}
             and bool(self._base_url)
         )
-        if needs_metadata_probe or can_tokenize:
+        if needs_metadata_probe or needs_tokenize_probe or can_tokenize:
 
             async def _probe_and_decide() -> dict[str, Any] | None:
                 if needs_metadata_probe:
                     await self._ensure_endpoint_metadata(model)
+                elif needs_tokenize_probe:
+                    await self._probe_tokenize_mode()
                 counted: int | None = None
                 source: str | None = None
                 if self._tokenize_mode in {"llamacpp", "vllm_chat"}:
