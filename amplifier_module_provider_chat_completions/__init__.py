@@ -1730,26 +1730,25 @@ class ChatCompletionsProvider:
         try:
             async with asyncio.timeout(count_timeout):
                 if mode == "llamacpp":
+                    if wire_tools and not self._apply_template_supports_tools:
+                        # Server previously rejected tools on /apply-template; fall back
+                        # immediately to the full serialized estimate (which includes tools)
+                        # instead of repeating a failing POST or undercounting tools.
+                        return None
                     tmpl_payload: dict[str, Any] = {"messages": wire_messages}
-                    sent_tools = bool(wire_tools and self._apply_template_supports_tools)
-                    if sent_tools:
+                    if wire_tools:
                         tmpl_payload["tools"] = wire_tools
                     tmpl_resp = await http_client.post(
                         f"{origin}/apply-template",
                         json=tmpl_payload,
                         headers=headers,
                     )
-                    if tmpl_resp.status_code != 200 and sent_tools:
-                        # llama.cpp without --jinja rejects tools on /apply-template;
-                        # cache that limitation and retry once without tools so we never
-                        # repeat a failing POST on every budget call.
-                        self._apply_template_supports_tools = False
-                        tmpl_resp = await http_client.post(
-                            f"{origin}/apply-template",
-                            json={"messages": wire_messages},
-                            headers=headers,
-                        )
                     if tmpl_resp.status_code != 200:
+                        if wire_tools and tmpl_resp.status_code in {400, 422}:
+                            # llama.cpp without --jinja rejects tools on /apply-template;
+                            # cache only explicit client rejection (never transient 5xx)
+                            # and fall back to the full serialized estimate.
+                            self._apply_template_supports_tools = False
                         return None
                     tmpl_data = tmpl_resp.json()
                     prompt = (
