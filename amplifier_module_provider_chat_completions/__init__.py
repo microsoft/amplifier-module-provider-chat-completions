@@ -325,6 +325,8 @@ class ChatCompletionsProvider:
         self._endpoint_model_metadata: dict[str, dict[str, Any]] = {}
         self._endpoint_metadata_probed: bool = False
         self._endpoint_metadata_lock: asyncio.Lock | None = None
+        self._tokenize_mode: str | None = None
+        self._tokenize_lock: asyncio.Lock | None = None
         self._budget_calibration: dict[str, tuple[float, int, int]] = {}
         # Ceiling on how long close() will wait for the HTTP client to shut
         # down. An httpx transport with a wedged connection can leave
@@ -1618,6 +1620,190 @@ class ChatCompletionsProvider:
                 )
             else:
                 self._endpoint_metadata_probed = True
+        await self._probe_tokenize_mode()
+
+    @staticmethod
+    def _endpoint_origin(base_url: str) -> str:
+        """Return server origin suitable for /tokenize & /apply-template endpoints."""
+        stripped = base_url.rstrip("/")
+        if stripped.endswith("/v1"):
+            return stripped[:-3]
+        return stripped
+
+    async def _probe_tokenize_mode(self) -> str:
+        """Lazily detect once whether the backend exposes llama.cpp or vLLM /tokenize."""
+        if self._tokenize_mode is not None:
+            return self._tokenize_mode
+        if not self._base_url:
+            self._tokenize_mode = "unsupported"
+            return self._tokenize_mode
+        if self._tokenize_lock is None:
+            self._tokenize_lock = asyncio.Lock()
+        async with self._tokenize_lock:
+            if self._tokenize_mode is not None:
+                return self._tokenize_mode
+            origin = self._endpoint_origin(self._base_url)
+            probe_timeout = (
+                min(self._timeout, 3.0) if self._timeout is not None else 3.0
+            )
+            headers: dict[str, str] = {"Content-Type": "application/json"}
+            if self._api_key and self._api_key != "not-needed":
+                headers["Authorization"] = f"Bearer {self._api_key}"
+            http_client = getattr(self.client, "_client", None)
+            if http_client is None or not hasattr(http_client, "post"):
+                self._tokenize_mode = "unsupported"
+                return self._tokenize_mode
+            try:
+                async with asyncio.timeout(probe_timeout):
+                    # 1) llama.cpp: POST /apply-template + POST /tokenize
+                    tmpl_resp = await http_client.post(
+                        f"{origin}/apply-template",
+                        json={"messages": [{"role": "user", "content": "hi"}]},
+                        headers=headers,
+                    )
+                    if tmpl_resp.status_code == 200:
+                        tmpl_data = tmpl_resp.json()
+                        if isinstance(tmpl_data, dict) and isinstance(
+                            tmpl_data.get("prompt"), str
+                        ):
+                            tok_resp = await http_client.post(
+                                f"{origin}/tokenize",
+                                json={"content": "hi"},
+                                headers=headers,
+                            )
+                            if tok_resp.status_code == 200:
+                                tok_data = tok_resp.json()
+                                if isinstance(tok_data, dict) and isinstance(
+                                    tok_data.get("tokens"), list
+                                ):
+                                    self._tokenize_mode = "llamacpp"
+                                    return self._tokenize_mode
+                    # 2) vLLM / SGLang: POST /tokenize with chat messages
+                    vllm_resp = await http_client.post(
+                        f"{origin}/tokenize",
+                        json={
+                            "model": self._model,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        },
+                        headers=headers,
+                    )
+                    if vllm_resp.status_code == 200:
+                        vllm_data = vllm_resp.json()
+                        if isinstance(vllm_data, dict) and (
+                            isinstance(vllm_data.get("count"), int)
+                            or isinstance(vllm_data.get("tokens"), list)
+                        ):
+                            self._tokenize_mode = "vllm_chat"
+                            return self._tokenize_mode
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "[PROVIDER] %s: /tokenize probe unsupported (%s)",
+                    self.name,
+                    type(exc).__name__,
+                )
+            self._tokenize_mode = "unsupported"
+            return self._tokenize_mode
+
+    async def _count_tokens_via_endpoint(
+        self,
+        model: str,
+        wire_messages: list[dict[str, Any]],
+        wire_tools: list[dict[str, Any]] | None,
+    ) -> int | None:
+        """Count exact tokens for a text-only chat payload via /tokenize when supported."""
+        mode = self._tokenize_mode
+        if mode not in {"llamacpp", "vllm_chat"} or not self._base_url:
+            return None
+        origin = self._endpoint_origin(self._base_url)
+        count_timeout = (
+            min(self._timeout, 5.0) if self._timeout is not None else 5.0
+        )
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self._api_key and self._api_key != "not-needed":
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        http_client = getattr(self.client, "_client", None)
+        if http_client is None or not hasattr(http_client, "post"):
+            return None
+        try:
+            async with asyncio.timeout(count_timeout):
+                if mode == "llamacpp":
+                    tmpl_payload: dict[str, Any] = {"messages": wire_messages}
+                    if wire_tools:
+                        tmpl_payload["tools"] = wire_tools
+                    tmpl_resp = await http_client.post(
+                        f"{origin}/apply-template",
+                        json=tmpl_payload,
+                        headers=headers,
+                    )
+                    if tmpl_resp.status_code != 200:
+                        return None
+                    tmpl_data = tmpl_resp.json()
+                    prompt = (
+                        tmpl_data.get("prompt")
+                        if isinstance(tmpl_data, dict)
+                        else None
+                    )
+                    if not isinstance(prompt, str):
+                        return None
+                    tok_resp = await http_client.post(
+                        f"{origin}/tokenize",
+                        json={"content": prompt, "add_special": False},
+                        headers=headers,
+                    )
+                    if tok_resp.status_code != 200:
+                        return None
+                    tok_data = tok_resp.json()
+                    tokens = (
+                        tok_data.get("tokens") if isinstance(tok_data, dict) else None
+                    )
+                    if isinstance(tokens, list):
+                        return len(tokens)
+                    return None
+                # vllm_chat
+                vllm_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": wire_messages,
+                }
+                if wire_tools:
+                    vllm_payload["tools"] = wire_tools
+                vllm_resp = await http_client.post(
+                    f"{origin}/tokenize",
+                    json=vllm_payload,
+                    headers=headers,
+                )
+                if vllm_resp.status_code != 200:
+                    return None
+                vllm_data = vllm_resp.json()
+                if not isinstance(vllm_data, dict):
+                    return None
+                if isinstance(vllm_data.get("count"), int) and not isinstance(
+                    vllm_data.get("count"), bool
+                ):
+                    return max(0, vllm_data["count"])
+                if isinstance(vllm_data.get("tokens"), list):
+                    return len(vllm_data["tokens"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "[PROVIDER] %s: /tokenize count failed (%s), falling back to estimate",
+                self.name,
+                type(exc).__name__,
+            )
+        return None
+
+    @staticmethod
+    def _count_wire_images(wire_messages: list[dict[str, Any]]) -> int:
+        count = 0
+        for msg in wire_messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        count += 1
+        return count
 
     @staticmethod
     def _strip_image_payloads_for_budget(
@@ -1762,6 +1948,8 @@ class ChatCompletionsProvider:
         model: str,
         context_estimate: int,
         options: Mapping[str, Any],
+        counted_input_tokens: int | None = None,
+        count_source: str | None = None,
     ) -> dict[str, Any] | None:
         context_window, max_output_ceiling, default_output = (
             self._effective_model_limits(model)
@@ -1790,10 +1978,27 @@ class ChatCompletionsProvider:
         wire_tools = (
             self._convert_tools_to_wire(request.tools) if request.tools else None
         )
-        serialized_bytes = self._serialized_budget_bytes(wire_messages, wire_tools)
-        estimated = self._estimate_input_tokens(
-            model, serialized_bytes, context_estimate=context_estimate
-        )
+        image_count = self._count_wire_images(wire_messages)
+        measurement: dict[str, Any] | None = None
+        if (
+            counted_input_tokens is not None
+            and image_count == 0
+            and isinstance(counted_input_tokens, int)
+            and not isinstance(counted_input_tokens, bool)
+            and counted_input_tokens >= 0
+        ):
+            safety_margin = max(64, math.ceil(counted_input_tokens * 0.03))
+            estimated = counted_input_tokens + safety_margin
+            measurement = {
+                "kind": "provider_count",
+                "source": count_source or "chat_completions.tokenize",
+                "input_tokens": int(counted_input_tokens),
+            }
+        else:
+            serialized_bytes = self._serialized_budget_bytes(wire_messages, wire_tools)
+            estimated = self._estimate_input_tokens(
+                model, serialized_bytes, context_estimate=context_estimate
+            )
         if estimated <= allowance:
             target = context_estimate
         elif context_estimate <= 0:
@@ -1803,13 +2008,16 @@ class ChatCompletionsProvider:
                 context_estimate - 1,
                 max(1, math.floor(context_estimate * allowance / estimated) - 1),
             )
-        return {
+        decision: dict[str, Any] = {
             "estimated_input_tokens": max(0, int(estimated)),
             "input_limit_tokens": int(allowance),
             "max_output_tokens": int(output_reserve),
             "context_token_budget": max(0, int(target)),
             "context_window_tokens": int(context_window),
         }
+        if measurement is not None:
+            decision["measurement"] = measurement
+        return decision
 
     def request_budget(
         self,
@@ -1821,9 +2029,11 @@ class ChatCompletionsProvider:
     ) -> dict[str, Any] | Awaitable[dict[str, Any] | None] | None:
         """Return a preflight input budget decision when the model window is known.
 
-        Returns synchronously once configured or endpoint-discovered limits are
-        available; otherwise lazily probes ``/v1/models`` once via an awaitable
-        without mutating conversation state or inventing unknown limits.
+        Returns synchronously when limits are configured locally and no live
+        tokenizer endpoint has been discovered; lazily probes ``/v1/models``
+        and ``/tokenize`` once via an awaitable when metadata is unknown, and
+        uses exact ``/tokenize`` counts (``provider_count``) on text-only
+        requests once a llama.cpp or vLLM tokenizer is confirmed.
         """
         if isinstance(context_estimate, bool) or not isinstance(context_estimate, int):
             raise ValueError("context_estimate must be a nonnegative integer")
@@ -1835,19 +2045,42 @@ class ChatCompletionsProvider:
         model = str(request.model or options.get("model") or self._model)
 
         context_window, _, _ = self._effective_model_limits(model)
-        if (
+        needs_metadata_probe = (
             context_window is None
             and not self._endpoint_metadata_probed
-            and self._base_url
-        ):
+            and bool(self._base_url)
+        )
+        can_tokenize = (
+            self._tokenize_mode in {"llamacpp", "vllm_chat"}
+            and bool(self._base_url)
+        )
+        if needs_metadata_probe or can_tokenize:
 
             async def _probe_and_decide() -> dict[str, Any] | None:
-                await self._ensure_endpoint_metadata(model)
+                if needs_metadata_probe:
+                    await self._ensure_endpoint_metadata(model)
+                counted: int | None = None
+                source: str | None = None
+                if self._tokenize_mode in {"llamacpp", "vllm_chat"}:
+                    wire_messages = self._convert_messages_to_wire(list(request.messages))
+                    if self._count_wire_images(wire_messages) == 0:
+                        wire_tools = (
+                            self._convert_tools_to_wire(request.tools)
+                            if request.tools
+                            else None
+                        )
+                        counted = await self._count_tokens_via_endpoint(
+                            model, wire_messages, wire_tools
+                        )
+                        if counted is not None:
+                            source = f"chat_completions.{self._tokenize_mode}_tokenize"
                 return self._build_budget_decision(
                     request,
                     model=model,
                     context_estimate=context_estimate,
                     options=options,
+                    counted_input_tokens=counted,
+                    count_source=source,
                 )
 
             return _probe_and_decide()
