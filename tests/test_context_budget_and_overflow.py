@@ -162,7 +162,7 @@ async def test_request_budget_lazily_probes_endpoint_n_ctx_and_populates_get_inf
 
 
 @pytest.mark.asyncio
-async def test_request_budget_returns_none_for_images_after_probing_metadata() -> None:
+async def test_request_budget_handles_images_using_text_only_lower_bound_after_probing() -> None:
     provider = ChatCompletionsProvider(
         config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
     )
@@ -174,22 +174,90 @@ async def test_request_budget_returns_none_for_images_after_probing_metadata() -
     mock_client.models.list = AsyncMock(return_value=page)
     provider._client = mock_client
 
-    image_request = ChatRequest(
+    # Large 2MB base64 PNG payload must NOT be counted as UTF-8 text tokens
+    huge_b64 = "A" * 2_000_000
+    small_image_request = ChatRequest(
         messages=[
             Message(
                 role="user",
                 content=[
                     TextBlock(text="describe this"),
-                    ImageBlock(source={"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}),
+                    ImageBlock(
+                        source={
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": huge_b64,
+                        }
+                    ),
                 ],
             )
         ]
     )
-    pending = provider.request_budget(image_request, context_estimate=1000)
+    pending = provider.request_budget(small_image_request, context_estimate=1000)
     assert inspect.isawaitable(pending)
-    assert await pending is None
-    # Endpoint window was still learned for get_info() / overflow recovery
+    decision = await pending
+    assert isinstance(decision, dict)
+    assert decision["context_window_tokens"] == 131072
+    assert decision["input_limit_tokens"] == 131072 - 4096
+    # Stripped base64 payload does not falsely inflate estimated input tokens
+    assert decision["estimated_input_tokens"] == 1000
+    assert decision["context_token_budget"] == 1000
+    # Endpoint window was learned for get_info() / overflow recovery
     assert provider.get_info().defaults["context_window"] == 131072
+
+    # Long text history (~391 KB JSON) with embedded screenshots must trigger
+    # preflight compaction instead of returning None and overflowing llama.cpp
+    long_text = "x" * 392_000
+    overflow_image_request = ChatRequest(
+        messages=[
+            Message(
+                role="user",
+                content=[
+                    TextBlock(text="old screenshot"),
+                    ImageBlock(
+                        source={
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": huge_b64,
+                        }
+                    ),
+                ],
+            ),
+            Message(role="assistant", content=long_text),
+            Message(role="user", content="continue"),
+        ]
+    )
+    over = provider.request_budget(overflow_image_request, context_estimate=98_000)
+    assert not inspect.isawaitable(over)
+    assert isinstance(over, dict)
+    assert over["estimated_input_tokens"] > over["input_limit_tokens"]
+    assert 0 < over["context_token_budget"] < 98_000
+
+    # Post-compaction follow-up that still retains a recent screenshot returns
+    # a concrete fitting decision (never None after a concrete attempt-0 budget)
+    post_compact = provider.request_budget(small_image_request, context_estimate=12_000)
+    assert isinstance(post_compact, dict)
+    assert post_compact["estimated_input_tokens"] <= post_compact["input_limit_tokens"]
+    assert post_compact["context_token_budget"] == 12_000
+
+
+def test_request_budget_uncalibrated_rate_catches_dense_json_overflow() -> None:
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 131072,
+        }
+    )
+    # 391 KB of dense JSON/code (~120K-130K real tokens, ~98K at naive bytes/4.0)
+    # must exceed 131072 - 4096 = 126976 and request compaction on turn 1.
+    dense_payload = '{"k":"' + ("a" * 391_000) + '"}'
+    request = ChatRequest(messages=[Message(role="user", content=dense_payload)])
+    decision = provider.request_budget(request, context_estimate=98_000)
+    assert isinstance(decision, dict)
+    assert decision["input_limit_tokens"] == 126_976
+    assert decision["estimated_input_tokens"] > decision["input_limit_tokens"]
+    assert 0 < decision["context_token_budget"] < 98_000
 
 
 @pytest.mark.asyncio
