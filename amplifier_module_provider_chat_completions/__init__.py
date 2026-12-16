@@ -1758,7 +1758,7 @@ class ChatCompletionsProvider:
                     tokens = (
                         tok_data.get("tokens") if isinstance(tok_data, dict) else None
                     )
-                    if isinstance(tokens, list):
+                    if isinstance(tokens, list) and (len(tokens) > 0 or not wire_messages):
                         return len(tokens)
                     return None
                 # vllm_chat
@@ -1781,9 +1781,15 @@ class ChatCompletionsProvider:
                 if isinstance(vllm_data.get("count"), int) and not isinstance(
                     vllm_data.get("count"), bool
                 ):
-                    return max(0, vllm_data["count"])
+                    raw_count = vllm_data["count"]
+                    if raw_count > 0 or (raw_count == 0 and not wire_messages):
+                        return raw_count
+                    return None
                 if isinstance(vllm_data.get("tokens"), list):
-                    return len(vllm_data["tokens"])
+                    tok_len = len(vllm_data["tokens"])
+                    if tok_len > 0 or not wire_messages:
+                        return tok_len
+                    return None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
