@@ -483,3 +483,51 @@ async def test_request_budget_concurrent_probe_and_cancellation() -> None:
     assert isinstance(d2, dict) and d2["context_window_tokens"] == 65536
     # 1 cancelled attempt + 1 shared probe = 2 total list calls
     assert calls == 2
+
+
+@pytest.mark.parametrize(
+    ("context_window", "expected_output"),
+    [
+        (131072, 32768),
+        (262144, 32768),
+        (65536, 16384),
+        (32768, 8192),
+        (8192, 2048),
+    ],
+)
+def test_get_info_scales_default_max_output_tokens_with_context_window(
+    context_window: int, expected_output: int
+) -> None:
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": context_window,
+        }
+    )
+    info = provider.get_info()
+    assert info.defaults["context_window"] == context_window
+    assert info.defaults["max_output_tokens"] == expected_output
+
+
+def test_get_info_respects_explicit_max_tokens_and_max_output_tokens() -> None:
+    provider_max_tokens = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 131072,
+            "max_tokens": 6144,
+        }
+    )
+    assert provider_max_tokens.get_info().defaults["max_output_tokens"] == 6144
+
+    provider_max_out = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "context_window": 131072,
+            "max_tokens": 6144,
+            "max_output_tokens": 16384,
+        }
+    )
+    assert provider_max_out.get_info().defaults["max_output_tokens"] == 16384

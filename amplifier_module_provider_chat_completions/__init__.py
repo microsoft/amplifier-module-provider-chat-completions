@@ -2058,9 +2058,18 @@ class ChatCompletionsProvider:
         )
         if effective_context:
             defaults["context_window"] = effective_context
-            defaults["max_output_tokens"] = effective_max_output or min(
-                max(self._max_tokens, 4096), max(1024, effective_context // 4)
-            )
+            if effective_max_output:
+                defaults["max_output_tokens"] = effective_max_output
+            elif "max_tokens" in self.config:
+                defaults["max_output_tokens"] = self._max_tokens
+            else:
+                # Scale the advertised output allowance with the model's context
+                # window (up to 32,768) so reasoning models on large-context
+                # endpoints are not starved at 4,096 tokens during compaction
+                # summarization when /v1/models omits max_output_tokens.
+                defaults["max_output_tokens"] = min(
+                    32768, max(1, effective_context // 4)
+                )
         elif effective_max_output:
             defaults["max_output_tokens"] = effective_max_output
         return ProviderInfo(

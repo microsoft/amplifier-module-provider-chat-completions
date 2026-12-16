@@ -352,7 +352,7 @@ async def test_list_models_parses_llamacpp_vllm_and_openrouter_metadata(monkeypa
 
         info = provider.get_info()
         assert info.defaults["context_window"] == 131072
-        assert info.defaults["max_output_tokens"] == 4096
+        assert info.defaults["max_output_tokens"] == 32768
         assert "vision" in info.capabilities
     finally:
         await provider.close()
