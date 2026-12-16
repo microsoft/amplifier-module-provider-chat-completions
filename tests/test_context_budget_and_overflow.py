@@ -531,3 +531,154 @@ def test_get_info_respects_explicit_max_tokens_and_max_output_tokens() -> None:
         }
     )
     assert provider_max_out.get_info().defaults["max_output_tokens"] == 16384
+
+
+@pytest.mark.asyncio
+async def test_request_budget_discovers_llamacpp_tokenize_and_returns_provider_count() -> None:
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "Qwen4-35B-A3B",
+                            "meta": {"n_ctx": 131072},
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/apply-template":
+            return httpx.Response(200, json={"prompt": "<|im_start|>user\nhi<|im_end|>"})
+        if request.url.path == "/tokenize":
+            return httpx.Response(200, json={"tokens": list(range(420))})
+        return httpx.Response(404)
+
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "Qwen4-35B-A3B",
+            "api_key": "test-local-key",
+        }
+    )
+    provider._client = openai.AsyncOpenAI(
+        base_url="http://127.0.0.1:8000/v1",
+        api_key="test-local-key",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        req = ChatRequest(messages=[Message(role="user", content="hello world")])
+        pending = provider.request_budget(req, context_estimate=50)
+        assert inspect.isawaitable(pending)
+        decision = await pending
+        assert isinstance(decision, dict)
+        assert provider._tokenize_mode == "llamacpp"
+        assert decision["measurement"] == {
+            "kind": "provider_count",
+            "source": "chat_completions.llamacpp_tokenize",
+            "input_tokens": 420,
+        }
+        assert decision["estimated_input_tokens"] >= 420 + 64
+
+        # Image requests must NOT falsely claim provider_count since /tokenize
+        # does not count vision patches.
+        img_req = ChatRequest(
+            messages=[
+                Message(
+                    role="user",
+                    content=[
+                        TextBlock(text="describe"),
+                        ImageBlock(
+                            source={
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "A" * 5000,
+                            }
+                        ),
+                    ],
+                )
+            ]
+        )
+        img_pending = provider.request_budget(img_req, context_estimate=200)
+        img_decision = await img_pending if inspect.isawaitable(img_pending) else img_pending
+        assert isinstance(img_decision, dict)
+        assert "measurement" not in img_decision
+        assert img_decision["estimated_input_tokens"] < 1000
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_request_budget_discovers_vllm_tokenize_and_caches_unsupported() -> None:
+    def vllm_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "llama-3", "max_model_len": 65536}]},
+            )
+        if request.url.path == "/apply-template":
+            return httpx.Response(404)
+        if request.url.path == "/tokenize":
+            return httpx.Response(200, json={"count": 310, "max_model_len": 65536})
+        return httpx.Response(404)
+
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8001/v1", "default_model": "llama-3"}
+    )
+    provider._client = openai.AsyncOpenAI(
+        base_url="http://127.0.0.1:8001/v1",
+        api_key="not-needed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(vllm_handler)),
+    )
+    try:
+        req = ChatRequest(messages=[Message(role="user", content="hello vllm")])
+        pending = provider.request_budget(req, context_estimate=20)
+        assert inspect.isawaitable(pending)
+        decision = await pending
+        assert isinstance(decision, dict)
+        assert provider._tokenize_mode == "vllm_chat"
+        assert decision["measurement"] == {
+            "kind": "provider_count",
+            "source": "chat_completions.vllm_chat_tokenize",
+            "input_tokens": 310,
+        }
+    finally:
+        await provider.close()
+
+    # Unsupported backend caches "unsupported" and stays synchronous afterward
+    probe_count = 0
+
+    def unsupported_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal probe_count
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "remote-m", "context_length": 32768}]},
+            )
+        probe_count += 1
+        return httpx.Response(404)
+
+    remote = ChatCompletionsProvider(
+        config={"base_url": "https://api.example.invalid/v1", "default_model": "remote-m"}
+    )
+    remote._client = openai.AsyncOpenAI(
+        base_url="https://api.example.invalid/v1",
+        api_key="test-key",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(unsupported_handler)),
+    )
+    try:
+        req = ChatRequest(messages=[Message(role="user", content="hi")])
+        d1 = await remote.request_budget(req, context_estimate=20)
+        assert isinstance(d1, dict)
+        assert remote._tokenize_mode == "unsupported"
+        assert "measurement" not in d1
+        first_probes = probe_count
+        d2 = remote.request_budget(req, context_estimate=20)
+        assert not inspect.isawaitable(d2)
+        assert probe_count == first_probes
+    finally:
+        await remote.close()
