@@ -682,3 +682,98 @@ async def test_request_budget_discovers_vllm_tokenize_and_caches_unsupported() -
         assert probe_count == first_probes
     finally:
         await remote.close()
+
+
+@pytest.mark.asyncio
+async def test_get_info_advertises_provider_count_for_llamacpp_and_vllm() -> None:
+    """get_info() advertises request_budget:provider_count once /tokenize + context_window are confirmed."""
+
+    def llamacpp_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "Qwen4-35B-A3B", "meta": {"n_ctx": 131072}}]},
+            )
+        if request.url.path == "/apply-template":
+            return httpx.Response(200, json={"prompt": "<|im_start|>user\nhi<|im_end|>"})
+        if request.url.path == "/tokenize":
+            return httpx.Response(200, json={"tokens": [1, 2, 3, 4]})
+        return httpx.Response(404)
+
+    provider = ChatCompletionsProvider(
+        config={"base_url": "http://127.0.0.1:8000/v1", "default_model": "Qwen4-35B-A3B"}
+    )
+    provider._client = openai.AsyncOpenAI(
+        base_url="http://127.0.0.1:8000/v1",
+        api_key="not-needed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(llamacpp_handler)),
+    )
+    try:
+        assert "request_budget:provider_count" not in provider.get_info().capabilities
+        models = await provider.list_models()
+        assert [m.id for m in models] == ["Qwen4-35B-A3B"]
+        assert provider._tokenize_mode == "llamacpp"
+        assert "request_budget:provider_count" in provider.get_info().capabilities
+    finally:
+        await provider.close()
+
+    def vllm_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "llama-3", "max_model_len": 65536}]},
+            )
+        if request.url.path == "/tokenize":
+            import json
+
+            body = json.loads(request.content.decode())
+            if body.get("model") == "llama-3":
+                return httpx.Response(200, json={"count": 42})
+            return httpx.Response(400)
+        return httpx.Response(404)
+
+    # Even without an explicit default_model, vLLM /tokenize probe uses the discovered model ID.
+    vllm_provider = ChatCompletionsProvider(config={"base_url": "http://127.0.0.1:8001/v1"})
+    vllm_provider._client = openai.AsyncOpenAI(
+        base_url="http://127.0.0.1:8001/v1",
+        api_key="not-needed",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(vllm_handler)),
+    )
+    try:
+        await vllm_provider.list_models()
+        assert vllm_provider._tokenize_mode == "vllm_chat"
+        assert "request_budget:provider_count" in vllm_provider.get_info().capabilities
+    finally:
+        await vllm_provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_info_omits_provider_count_when_unsupported_or_context_unknown() -> None:
+    """Generic endpoints without /tokenize or without a known context_window never advertise provider_count."""
+
+    def generic_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "remote-m", "context_length": 32768}]},
+            )
+        return httpx.Response(404)
+
+    generic = ChatCompletionsProvider(
+        config={"base_url": "https://api.example.invalid/v1", "default_model": "remote-m"}
+    )
+    generic._client = openai.AsyncOpenAI(
+        base_url="https://api.example.invalid/v1",
+        api_key="test-key",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(generic_handler)),
+    )
+    try:
+        await generic.list_models()
+        assert generic._tokenize_mode == "unsupported"
+        assert "request_budget:provider_count" not in generic.get_info().capabilities
+    finally:
+        await generic.close()
+
+    no_ctx = ChatCompletionsProvider(config={"base_url": "http://127.0.0.1:8000/v1"})
+    no_ctx._tokenize_mode = "llamacpp"
+    assert "request_budget:provider_count" not in no_ctx.get_info().capabilities

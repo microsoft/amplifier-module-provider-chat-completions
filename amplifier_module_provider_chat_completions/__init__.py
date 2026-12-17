@@ -1533,6 +1533,12 @@ class ChatCompletionsProvider:
                 self._endpoint_model_metadata[info.id] = meta
             else:
                 self._endpoint_model_metadata.pop(info.id, None)
+        if (
+            self._tokenize_mode is None
+            and self._endpoint_model_metadata
+            and hasattr(getattr(self.client, "_client", None), "post")
+        ):
+            await self._probe_tokenize_mode()
         selected = set(policy.select(list(models_by_id)))
         return [models_by_id[model_id] for model_id in sorted(selected)]
 
@@ -1680,10 +1686,15 @@ class ChatCompletionsProvider:
                                     self._tokenize_mode = "llamacpp"
                                     return self._tokenize_mode
                     # 2) vLLM / SGLang: POST /tokenize with chat messages
+                    probe_model = (
+                        self._model
+                        if self._model in self._endpoint_model_metadata
+                        else next(iter(self._endpoint_model_metadata), self._model)
+                    )
                     vllm_resp = await http_client.post(
                         f"{origin}/tokenize",
                         json={
-                            "model": self._model,
+                            "model": probe_model,
                             "messages": [{"role": "user", "content": "hi"}],
                         },
                         headers=headers,
@@ -2315,6 +2326,17 @@ class ChatCompletionsProvider:
         effective_max_output = (
             self._max_output_tokens or discovered.get("max_output_tokens") or None
         )
+        has_known_context = effective_context is not None or any(
+            meta.get("context_window")
+            for meta in self._endpoint_model_metadata.values()
+        )
+        if (
+            self._tokenize_mode in {"llamacpp", "vllm_chat"}
+            and bool(self._base_url)
+            and has_known_context
+            and "request_budget:provider_count" not in capabilities
+        ):
+            capabilities.append("request_budget:provider_count")
         if effective_context:
             defaults["context_window"] = effective_context
             if effective_max_output:
