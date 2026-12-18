@@ -82,6 +82,18 @@ _CONTEXT_OVERFLOW_MESSAGE_MARKERS: tuple[str, ...] = (
     "input is too long",
 )
 
+_UNSUPPORTED_REASONING_EFFORT_FIELD_MARKERS: tuple[str, ...] = (
+    "unknown",
+    "unrecognized",
+    "unexpected",
+    "extra_forbidden",
+    "extra inputs",
+    "not permitted",
+    "not supported",
+    "unsupported",
+    "additional properties",
+)
+
 # Config keys this provider actively reads. `priority` is read by the
 # orchestrator's provider-selection logic AND by this module itself
 # (self._priority); `extra_request_params` is app-cli-reserved. Both must
@@ -95,6 +107,7 @@ _KNOWN_CONFIG_KEYS = frozenset(
         "max_tokens",
         "max_output_tokens",
         "context_window",
+        "reasoning_effort",
         "temperature",
         "timeout",
         "max_retries",
@@ -119,6 +132,35 @@ _KNOWN_CONFIG_KEYS = frozenset(
 
 def _positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
+
+
+def _classify_reasoning_effort_error(exc: Exception) -> str | None:
+    """Classify a 400/422 error indicating reasoning_effort rejection.
+
+    Returns:
+        ``"field"`` if the endpoint rejected the ``reasoning_effort`` parameter
+        itself, ``"value"`` if the endpoint rejected the supplied effort value,
+        or ``None`` if the error is unrelated to ``reasoning_effort``.
+    """
+    if not isinstance(exc, (openai.BadRequestError, openai.UnprocessableEntityError)):
+        return None
+    parts = [str(exc)]
+    body = getattr(exc, "body", None)
+    if body is not None:
+        try:
+            parts.append(
+                json.dumps(body, ensure_ascii=False)
+                if isinstance(body, (dict, list))
+                else str(body)
+            )
+        except Exception:
+            parts.append(str(body))
+    lowered = " ".join(parts).lower()
+    if "reasoning_effort" not in lowered:
+        return None
+    if any(marker in lowered for marker in _UNSUPPORTED_REASONING_EFFORT_FIELD_MARKERS):
+        return "field"
+    return "value"
 
 
 def _extract_model_metadata(model: Any) -> dict[str, Any]:
@@ -322,6 +364,13 @@ class ChatCompletionsProvider:
             self._config_int(_max_out_raw, 0) if _max_out_raw is not None else 0
         )
         self._max_output_tokens: int | None = _max_out_val if _max_out_val > 0 else None
+        _effort_raw = self.config.get("reasoning_effort")
+        self._reasoning_effort: str | None = (
+            _effort_raw.strip()
+            if isinstance(_effort_raw, str) and _effort_raw.strip()
+            else None
+        )
+        self._unsupported_reasoning_effort: set[tuple[str, str]] = set()
         self._endpoint_model_metadata: dict[str, dict[str, Any]] = {}
         self._endpoint_metadata_probed: bool = False
         self._endpoint_metadata_lock: asyncio.Lock | None = None
@@ -1085,6 +1134,44 @@ class ChatCompletionsProvider:
             text="".join(text_parts) if text_parts else None,
         )
 
+    @property
+    def default_model(self) -> str:
+        """Configured default model ID (matches other Amplifier providers)."""
+        return self._model
+
+    @default_model.setter
+    def default_model(self, value: str) -> None:
+        self._model = str(value)
+
+    async def _create_completion_with_effort_fallback(
+        self,
+        params: dict[str, Any],
+        *,
+        model: str,
+        auto_effort: str | None,
+    ) -> Any:
+        """Send chat.completions.create(), stripping auto-attached reasoning_effort once if rejected."""
+        try:
+            return await self.client.chat.completions.create(**params)
+        except Exception as exc:
+            if auto_effort is None or "reasoning_effort" not in params:
+                raise
+            rejection = _classify_reasoning_effort_error(exc)
+            if rejection is None:
+                raise
+            cache_key = (model, "*" if rejection == "field" else auto_effort)
+            self._unsupported_reasoning_effort.add(cache_key)
+            logger.info(
+                "[PROVIDER] %s: endpoint rejected reasoning_effort=%r for model=%s (%s); "
+                "retrying without reasoning_effort",
+                self.name,
+                auto_effort,
+                model,
+                rejection,
+            )
+            retry_params = {k: v for k, v in params.items() if k != "reasoning_effort"}
+            return await self.client.chat.completions.create(**retry_params)
+
     async def _complete_non_streaming(
         self,
         wire_messages: list[dict[str, Any]],
@@ -1123,9 +1210,24 @@ class ChatCompletionsProvider:
         cap_field, cap_value = self._resolve_wire_output_cap(request, request_options)
         if cap_field is not None and cap_field not in params:
             params[cap_field] = cap_value
+        effort, effort_from_extra = self._resolve_reasoning_effort(
+            request, request_options
+        )
+        auto_effort: str | None = None
+        if (
+            effort is not None
+            and not effort_from_extra
+            and "reasoning_effort" not in params
+            and (model, "*") not in self._unsupported_reasoning_effort
+            and (model, effort) not in self._unsupported_reasoning_effort
+        ):
+            params["reasoning_effort"] = effort
+            auto_effort = effort
 
         params.setdefault("timeout", self._sdk_timeout)
-        response = await self.client.chat.completions.create(**params)
+        response = await self._create_completion_with_effort_fallback(
+            params, model=model, auto_effort=auto_effort
+        )
         return self._build_response(response), response
 
     async def _complete_streaming(
@@ -1185,9 +1287,24 @@ class ChatCompletionsProvider:
         cap_field, cap_value = self._resolve_wire_output_cap(request, request_options)
         if cap_field is not None and cap_field not in params:
             params[cap_field] = cap_value
+        effort, effort_from_extra = self._resolve_reasoning_effort(
+            request, request_options
+        )
+        auto_effort: str | None = None
+        if (
+            effort is not None
+            and not effort_from_extra
+            and "reasoning_effort" not in params
+            and (model, "*") not in self._unsupported_reasoning_effort
+            and (model, effort) not in self._unsupported_reasoning_effort
+        ):
+            params["reasoning_effort"] = effort
+            auto_effort = effort
 
         params.setdefault("timeout", self._sdk_timeout)
-        stream = await self.client.chat.completions.create(**params)
+        stream = await self._create_completion_with_effort_fallback(
+            params, model=model, auto_effort=auto_effort
+        )
 
         # ── Streaming event state ────────────────────────────────────────────
         # One request_id per call; shared across all llm:stream_* events.
@@ -1567,6 +1684,10 @@ class ChatCompletionsProvider:
             default_output = max(1, context_window // 4)
         return context_window, max_output_ceiling, default_output
 
+    async def refresh_model_metadata(self, model: str | None = None) -> None:
+        """Warm endpoint /v1/models metadata once so get_info() reflects live limits."""
+        await self._ensure_endpoint_metadata(model or self._model)
+
     async def _ensure_endpoint_metadata(self, model: str) -> None:
         """Lazily probe /v1/models once when context_window is not yet known."""
         if (
@@ -1937,6 +2058,29 @@ class ChatCompletionsProvider:
                 return "max_tokens", candidate
         return None, None
 
+    def _resolve_reasoning_effort(
+        self,
+        request: ChatRequest,
+        options: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, bool]:
+        """Resolve effective reasoning_effort and whether extra_request_params owns it."""
+        extra = self._extra_request_params or {}
+        if "reasoning_effort" in extra:
+            val = extra.get("reasoning_effort")
+            return (
+                val.strip() if isinstance(val, str) and val.strip() else None,
+                True,
+            )
+        opts = options or {}
+        for candidate in (
+            opts.get("reasoning_effort"),
+            getattr(request, "reasoning_effort", None),
+            self._reasoning_effort,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip(), False
+        return None, False
+
     def _resolve_output_reserve(
         self,
         request: ChatRequest,
@@ -2167,25 +2311,6 @@ class ChatCompletionsProvider:
         async def _single_attempt() -> ChatCompletionsChatResponse:
             start_time = time.monotonic()
 
-            # Task 8: Build llm:request event payload, include raw params when raw=True
-            request_payload: dict[str, Any] = {
-                "provider": self.name,
-                "model": self._model,
-            }
-            if self._raw:
-                raw_params: dict[str, Any] = {
-                    "model": request.model or self._model,
-                    "messages": wire_messages,
-                    "stream": self._use_streaming,
-                }
-                if wire_tools:
-                    raw_params["tools"] = wire_tools
-                request_payload["raw"] = redact_secrets(raw_params)
-
-            await self._emit_event(
-                "llm:request", request_payload, image_values=image_values
-            )
-
             # Per-request stream override: metadata={"stream": False} forces the
             # non-streaming path for this call only.  Uses an identity check (`is
             # False`) so falsy-but-not-False values (e.g. 0) do NOT suppress
@@ -2194,6 +2319,41 @@ class ChatCompletionsProvider:
             _use_streaming = self._use_streaming
             if isinstance(_meta, dict) and _meta.get("stream") is False:
                 _use_streaming = False
+
+            # Task 8: Build llm:request event payload, include raw params when raw=True
+            _effective_model = request.model or self._model
+            request_payload: dict[str, Any] = {
+                "provider": self.name,
+                "model": _effective_model,
+            }
+            if self._raw:
+                raw_params: dict[str, Any] = {
+                    "model": _effective_model,
+                    "messages": wire_messages,
+                    "stream": _use_streaming,
+                }
+                if wire_tools:
+                    raw_params["tools"] = wire_tools
+                _cap_field, _cap_value = self._resolve_wire_output_cap(request, kwargs)
+                if _cap_field is not None:
+                    raw_params[_cap_field] = _cap_value
+                _effort, _effort_from_extra = self._resolve_reasoning_effort(
+                    request, kwargs
+                )
+                if _effort is not None and (
+                    _effort_from_extra
+                    or (
+                        (_effective_model, "*") not in self._unsupported_reasoning_effort
+                        and (_effective_model, _effort)
+                        not in self._unsupported_reasoning_effort
+                    )
+                ):
+                    raw_params["reasoning_effort"] = _effort
+                request_payload["raw"] = redact_secrets(raw_params)
+
+            await self._emit_event(
+                "llm:request", request_payload, image_values=image_values
+            )
 
             try:
                 async with asyncio.timeout(self._timeout):
@@ -2309,6 +2469,8 @@ class ChatCompletionsProvider:
             "temperature": 0.7,
             "timeout": None,
         }
+        if self._reasoning_effort is not None:
+            defaults["reasoning_effort"] = self._reasoning_effort
         effective_context = (
             self._context_window or discovered.get("context_window") or None
         )
