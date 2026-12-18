@@ -177,6 +177,23 @@ def _positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+_REASONING_EFFORT_VALUE_CODES: frozenset[str] = frozenset(
+    {
+        "unsupported_value",
+        "invalid_value",
+        "invalid_enum_value",
+    }
+)
+
+_REASONING_EFFORT_FIELD_CODES: frozenset[str] = frozenset(
+    {
+        "unknown_parameter",
+        "unsupported_parameter",
+        "unrecognized_request_argument",
+    }
+)
+
+
 def _classify_reasoning_effort_error(exc: Exception) -> str | None:
     """Classify a 400/422 error affirmatively attributing rejection to reasoning_effort.
 
@@ -214,30 +231,34 @@ def _classify_reasoning_effort_error(exc: Exception) -> str | None:
         if isinstance(detail, str):
             structured_msg = detail
 
-        # 2. OpenAI-style `{"error": {"message": ..., "param": ..., "code": ...}}`
-        err_obj = body.get("error")
-        if isinstance(err_obj, Mapping):
+        # 2. OpenAI-style error object: the OpenAI SDK unwraps `{"error": {...}}`
+        #    onto `exc.body` directly, while mock/proxy callers may pass the nested
+        #    envelope. Normalize both shapes before reading `param`, `code`, `message`.
+        raw_err = body.get("error")
+        err_obj: Mapping[str, Any] | None = (
+            raw_err if isinstance(raw_err, Mapping) else body
+        )
+        if err_obj is not None:
             param = err_obj.get("param")
-            code = str(err_obj.get("code") or "").lower()
+            code = str(err_obj.get("code") or "").strip().lower()
             err_msg = err_obj.get("message")
             if isinstance(param, str) and param.strip():
                 if param.strip().lower() != "reasoning_effort":
                     return None
+                if code in _REASONING_EFFORT_VALUE_CODES:
+                    return "value"
+                if code in _REASONING_EFFORT_FIELD_CODES:
+                    return "field"
                 msg_text = str(err_msg or "")
                 if _REASONING_EFFORT_PARAM_VALUE_RE.search(msg_text):
                     return "value"
-                if code in {
-                    "unknown_parameter",
-                    "unsupported_parameter",
-                } or _REASONING_EFFORT_PARAM_FIELD_RE.search(msg_text):
+                if _REASONING_EFFORT_PARAM_FIELD_RE.search(msg_text):
                     return "field"
                 return "value"
             if isinstance(err_msg, str):
                 structured_msg = err_msg
-        elif isinstance(err_obj, str):
-            structured_msg = err_obj
-        elif isinstance(body.get("message"), str):
-            structured_msg = body["message"]
+        if structured_msg is None and isinstance(raw_err, str):
+            structured_msg = raw_err
 
     text = structured_msg if structured_msg is not None else str(exc)
     if "reasoning_effort" not in text.lower():

@@ -503,3 +503,101 @@ async def test_raw_request_event_records_effective_stream_max_tokens_and_reasoni
         assert raw["reasoning_effort"] == "low"
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_openai_sdk_unwrapped_structured_error_body_attribution():
+    """Real OpenAI SDK unwraps `{"error": {...}}` onto `exc.body`; verify all 3 structured cases."""
+    from amplifier_core.llm_errors import InvalidRequestError
+
+    # Case 1: param="reasoning_effort", code="unsupported_parameter", generic message -> "field"
+    seen_1: list[dict] = []
+
+    def handler_field(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_1.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Parameter not supported",
+                        "param": "reasoning_effort",
+                        "code": "unsupported_parameter",
+                    }
+                },
+            )
+        return httpx.Response(200, json=_completion_json("ok-field"))
+
+    p1 = _make_provider(handler_field)
+    try:
+        resp = await p1.complete(
+            ChatRequest(messages=[Message(role="user", content="hi")], reasoning_effort="low")
+        )
+        assert resp.text == "ok-field"
+        assert len(seen_1) == 2
+        assert ("Qwen4-35B-A3B", "*") in p1._unsupported_reasoning_effort
+    finally:
+        await p1.close()
+
+    # Case 2: param="temperature" with message echoing "reasoning_effort" -> None (no retry)
+    seen_2: list[dict] = []
+
+    def handler_other_param(request: httpx.Request) -> httpx.Response:
+        seen_2.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Invalid value while checking reasoning_effort",
+                    "param": "temperature",
+                    "code": "invalid_value",
+                }
+            },
+        )
+
+    p2 = _make_provider(handler_other_param)
+    try:
+        with pytest.raises(InvalidRequestError):
+            await p2.complete(
+                ChatRequest(messages=[Message(role="user", content="hi")], reasoning_effort="low")
+            )
+        assert len(seen_2) == 1
+        assert p2._unsupported_reasoning_effort == set()
+    finally:
+        await p2.close()
+
+    # Case 3: param="reasoning_effort", code="unsupported_value", ambiguous message -> "value" only
+    seen_3: list[dict] = []
+
+    def handler_value_code(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_3.append(body)
+        if body.get("reasoning_effort") == "minimal":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Invalid parameter: reasoning_effort",
+                        "param": "reasoning_effort",
+                        "code": "unsupported_value",
+                    }
+                },
+            )
+        return httpx.Response(200, json=_completion_json("ok-value"))
+
+    p3 = _make_provider(handler_value_code)
+    try:
+        r1 = await p3.complete(
+            ChatRequest(messages=[Message(role="user", content="one")], reasoning_effort="minimal")
+        )
+        assert r1.text == "ok-value"
+        assert ("Qwen4-35B-A3B", "*") not in p3._unsupported_reasoning_effort
+        assert ("Qwen4-35B-A3B", "minimal") in p3._unsupported_reasoning_effort
+        r2 = await p3.complete(
+            ChatRequest(messages=[Message(role="user", content="two")], reasoning_effort="low")
+        )
+        assert r2.text == "ok-value"
+        assert seen_3[-1]["reasoning_effort"] == "low"
+    finally:
+        await p3.close()
