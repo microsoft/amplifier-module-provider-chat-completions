@@ -253,8 +253,209 @@ async def test_reasoning_effort_value_rejection_only_caches_that_value():
 
 
 @pytest.mark.asyncio
-async def test_extra_request_params_reasoning_effort_is_not_silently_stripped():
+async def test_unsupported_value_wording_does_not_poison_model_wide_effort_cache():
+    """Value rejections mentioning 'unsupported' must NOT cache (model, '*')."""
+    seen_bodies: list[dict] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if body.get("reasoning_effort") == "minimal":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unsupported value: reasoning_effort minimal; supported values low, high",
+                        "param": "reasoning_effort",
+                    }
+                },
+            )
+        return httpx.Response(200, json=_completion_json("ok"))
+
+    provider = _make_provider(handler)
+    try:
+        resp1 = await provider.complete(
+            ChatRequest(messages=[Message(role="user", content="one")], reasoning_effort="minimal")
+        )
+        assert resp1.text == "ok"
+        assert len(seen_bodies) == 2
+        assert seen_bodies[0]["reasoning_effort"] == "minimal"
+        assert "reasoning_effort" not in seen_bodies[1]
+        assert ("Qwen4-35B-A3B", "*") not in provider._unsupported_reasoning_effort
+        assert ("Qwen4-35B-A3B", "minimal") in provider._unsupported_reasoning_effort
+
+        # Valid efforts ('low', 'high') must still be sent.
+        resp2 = await provider.complete(
+            ChatRequest(messages=[Message(role="user", content="two")], reasoning_effort="low")
+        )
+        assert resp2.text == "ok"
+        assert seen_bodies[2]["reasoning_effort"] == "low"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_streaming", [False, True])
+async def test_unrelated_400_echoing_reasoning_effort_does_not_retry_or_mutate_cache(use_streaming: bool):
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "unknown field foo; input: {reasoning_effort: low}",
+                }
+            },
+        )
+
+    provider = _make_provider(handler, use_streaming=use_streaming)
+    try:
+        with pytest.raises(Exception):
+            await provider.complete(
+                ChatRequest(messages=[Message(role="user", content="hi")], reasoning_effort="low")
+            )
+        assert len(seen_bodies) == 1
+        assert provider._unsupported_reasoning_effort == set()
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_fallback_does_not_poison_cache_and_preserves_original_error():
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unrecognized request argument supplied: reasoning_effort"}},
+            )
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Secondary error on retry"}},
+        )
+
+    provider = _make_provider(handler)
+    try:
+        with pytest.raises(Exception, match="reasoning_effort"):
+            await provider.complete(
+                ChatRequest(messages=[Message(role="user", content="hi")], reasoning_effort="low")
+            )
+        assert len(seen_bodies) == 2
+        assert provider._unsupported_reasoning_effort == set()
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_effort_cache_isolates_models_and_uses_post_merge_extra_model():
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if body["model"] == "strict-model" and "reasoning_effort" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unrecognized request argument supplied: reasoning_effort"}},
+            )
+        return httpx.Response(200, json=_completion_json("ok", model=body["model"]))
+
+    # Model A vs Model B isolation
+    provider = _make_provider(handler, default_model="strict-model")
+    try:
+        await provider.complete(
+            ChatRequest(messages=[Message(role="user", content="a")], reasoning_effort="low")
+        )
+        assert ("strict-model", "*") in provider._unsupported_reasoning_effort
+
+        await provider.complete(
+            ChatRequest(
+                messages=[Message(role="user", content="b")],
+                model="reasoning-model",
+                reasoning_effort="low",
+            )
+        )
+        assert seen_bodies[-1]["model"] == "reasoning-model"
+        assert seen_bodies[-1]["reasoning_effort"] == "low"
+    finally:
+        await provider.close()
+
+    # Post-merge extra_request_params["model"] is used as cache key
+    seen_bodies.clear()
+    provider_extra = _make_provider(
+        handler,
+        default_model="reasoning-model",
+        extra_request_params={"model": "strict-model"},
+    )
+    try:
+        await provider_extra.complete(
+            ChatRequest(messages=[Message(role="user", content="c")], reasoning_effort="low")
+        )
+        assert ("strict-model", "*") in provider_extra._unsupported_reasoning_effort
+        assert ("reasoning-model", "*") not in provider_extra._unsupported_reasoning_effort
+    finally:
+        await provider_extra.close()
+
+
+@pytest.mark.asyncio
+async def test_refresh_model_metadata_returns_model_bound_limits_for_selected_model():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {"id": "large-default", "object": "model", "meta": {"n_ctx": 131072}},
+                        {
+                            "id": "small-selected",
+                            "object": "model",
+                            "max_model_len": 65536,
+                            "max_output_tokens": 8192,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    provider = _make_provider(handler, default_model="large-default")
+    try:
+        small_meta = await provider.refresh_model_metadata("small-selected")
+        assert small_meta == {
+            "model": "small-selected",
+            "context_window": 65536,
+            "max_output_tokens": 8192,
+        }
+        unknown_meta = await provider.refresh_model_metadata("unknown-model")
+        assert unknown_meta == {
+            "model": "unknown-model",
+            "context_window": None,
+            "max_output_tokens": None,
+        }
+        large_meta = await provider.refresh_model_metadata("large-default")
+        assert large_meta == {
+            "model": "large-default",
+            "context_window": 131072,
+            "max_output_tokens": 32768,
+        }
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_extra_request_params_reasoning_effort_is_not_silently_stripped():
+    from amplifier_core.llm_errors import InvalidRequestError
+
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(
             400,
             json={"error": {"message": "Unrecognized request argument supplied: reasoning_effort"}},
@@ -262,8 +463,11 @@ async def test_extra_request_params_reasoning_effort_is_not_silently_stripped():
 
     provider = _make_provider(handler, extra_request_params={"reasoning_effort": "low"})
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(InvalidRequestError):
             await provider.complete(ChatRequest(messages=[Message(role="user", content="hi")]))
+        assert len(seen_bodies) == 1
+        assert seen_bodies[0]["reasoning_effort"] == "low"
+        assert provider._unsupported_reasoning_effort == set()
     finally:
         await provider.close()
 
