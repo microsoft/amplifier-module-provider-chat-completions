@@ -489,11 +489,11 @@ async def test_list_models_repeated_cursor_fails_promptly_without_leaking():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cursor_attr",
-    ["next_cursor", "cursor", "after", "last_id", "next_page_token", "params"],
+    ["next_cursor", "cursor", "after", "last_id", "next_page_token"],
 )
 async def test_list_models_repeated_explicit_cursor_attr_fails_promptly(cursor_attr):
     provider = ChatCompletionsProvider(config={"model": "not-real", "max_retries": 0})
-    cursor_val = {"after": "stuck-tok"} if cursor_attr == "params" else "stuck-tok"
+    cursor_val = "stuck-tok"
     page2_next = AsyncMock()
     page2 = _make_fake_page(
         [SimpleNamespace(id="model-b")],
@@ -517,6 +517,62 @@ async def test_list_models_repeated_explicit_cursor_attr_fails_promptly(cursor_a
     _assert_sanitized_non_retryable_catalog_error(exc_info.value, "stuck-tok")
     assert page1.get_next_page.await_count == 1
     page2_next.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_list_models_repeated_ids_with_advancing_cursors_succeeds():
+    """Repeated page IDs with distinct advancing cursors must not be rejected."""
+    provider = ChatCompletionsProvider(config={"model": "not-real", "max_retries": 0})
+    page3 = _make_fake_page([SimpleNamespace(id="model-b")], has_next=False)
+    page2 = _make_fake_page(
+        [SimpleNamespace(id="model-a")],
+        has_next=True,
+        next_page_fn=AsyncMock(return_value=page3),
+        page_info=PageInfo(params={"after": "cursor-2"}),
+    )
+    page1 = _make_fake_page(
+        [SimpleNamespace(id="model-a")],
+        has_next=True,
+        next_page_fn=AsyncMock(return_value=page2),
+        page_info=PageInfo(params={"after": "cursor-1"}),
+    )
+    provider._client = SimpleNamespace(
+        models=SimpleNamespace(list=AsyncMock(return_value=page1))
+    )
+
+    assert model_ids(await provider.list_models()) == ["model-a", "model-b"]
+    assert page1.get_next_page.await_count == 1
+    assert page2.get_next_page.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_list_models_static_params_attr_on_custom_page_succeeds():
+    """Generic static params={'limit': 1} on custom pages is not treated as a repeated cursor."""
+    provider = ChatCompletionsProvider(config={"model": "not-real", "max_retries": 0})
+    page3 = _make_fake_page(
+        [SimpleNamespace(id="model-c")],
+        has_next=False,
+        params={"limit": 1},
+    )
+    page2 = _make_fake_page(
+        [SimpleNamespace(id="model-b")],
+        has_next=True,
+        next_page_fn=AsyncMock(return_value=page3),
+        params={"limit": 1},
+    )
+    page1 = _make_fake_page(
+        [SimpleNamespace(id="model-a")],
+        has_next=True,
+        next_page_fn=AsyncMock(return_value=page2),
+        params={"limit": 1},
+    )
+    provider._client = SimpleNamespace(
+        models=SimpleNamespace(list=AsyncMock(return_value=page1))
+    )
+
+    assert model_ids(await provider.list_models()) == ["model-a", "model-b", "model-c"]
+    assert page1.get_next_page.await_count == 1
+    assert page2.get_next_page.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -554,16 +610,19 @@ async def test_list_models_multi_page_cycle_fails_promptly(with_cursors):
 
 
 @pytest.mark.asyncio
-async def test_list_models_non_advancing_page_without_cursor_fails_promptly():
+@pytest.mark.parametrize("repeated_ids", [("model-a",), ("model-a", "model-b")])
+async def test_list_models_non_advancing_page_without_cursor_fails_promptly(
+    repeated_ids,
+):
     provider = ChatCompletionsProvider(config={"model": "not-real", "max_retries": 0})
     page2_next = AsyncMock()
     page2 = _make_fake_page(
-        [SimpleNamespace(id="model-a"), SimpleNamespace(id="model-b")],
+        [SimpleNamespace(id=mid) for mid in repeated_ids],
         has_next=True,
         next_page_fn=page2_next,
     )
     page1 = _make_fake_page(
-        [SimpleNamespace(id="model-a"), SimpleNamespace(id="model-b")],
+        [SimpleNamespace(id=mid) for mid in repeated_ids],
         has_next=True,
         next_page_fn=AsyncMock(return_value=page2),
     )
@@ -870,3 +929,52 @@ async def test_ensure_endpoint_metadata_guards_cyclic_and_unbounded_pagination(
     # Broken/cyclic probe must not partially commit metadata from an invalid catalog.
     assert limits["context_window"] is None
     assert provider._endpoint_model_metadata == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_page2", ["missing", None, "not-a-list"])
+async def test_ensure_endpoint_metadata_no_partial_commit_on_malformed_later_page(
+    malformed_page2,
+):
+    """Malformed data on a later page must not commit earlier pages into cached metadata."""
+    provider = ChatCompletionsProvider(
+        config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "default_model": "target-model",
+        }
+    )
+    cached_before = {
+        "previously-cached": {
+            "context_window": 4096,
+            "max_output_tokens": 1024,
+            "capabilities": [],
+        }
+    }
+    provider._endpoint_model_metadata = dict(cached_before)
+
+    if malformed_page2 == "missing":
+        page2 = SimpleNamespace(has_next_page=lambda: False)
+    else:
+        page2 = SimpleNamespace(data=malformed_page2, has_next_page=lambda: False)
+
+    page1 = _make_fake_page(
+        [SimpleNamespace(id="target-model", meta={"n_ctx": 131072})],
+        has_next=True,
+        next_page_fn=AsyncMock(return_value=page2),
+        page_info=PageInfo(params={"after": "target-model"}),
+    )
+    provider._client = SimpleNamespace(
+        models=SimpleNamespace(list=AsyncMock(return_value=page1))
+    )
+
+    limits = await provider.refresh_model_metadata("target-model")
+    assert provider._endpoint_metadata_probed is True
+    assert page1.get_next_page.await_count == 1
+    assert limits["context_window"] is None
+    assert provider._endpoint_model_metadata == cached_before
+
+
+def test_module_does_not_leak_walrus_loop_variable():
+    import amplifier_module_provider_chat_completions as mod
+
+    assert not hasattr(mod, "t")

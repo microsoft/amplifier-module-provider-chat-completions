@@ -182,9 +182,9 @@ def _positive_int(value: Any) -> int | None:
 MAX_MODEL_DISCOVERY_PAGES = 100
 
 _OPENAI_UNSET_TYPES: tuple[type[Any], ...] = tuple(
-    t
-    for name in ("NotGiven", "Omit")
-    if isinstance(t := getattr(openai, name, None), type)
+    candidate
+    for candidate in (getattr(openai, name, None) for name in ("NotGiven", "Omit"))
+    if isinstance(candidate, type)
 )
 
 _PAGE_CURSOR_ATTRS: tuple[str, ...] = (
@@ -196,7 +196,6 @@ _PAGE_CURSOR_ATTRS: tuple[str, ...] = (
     "last_id",
     "next_page",
     "next_page_url",
-    "params",
 )
 
 
@@ -281,8 +280,6 @@ def _extract_page_cursor(page: Any) -> Any:
         raw = getattr(page, attr)
         if callable(raw):
             continue
-        if attr == "params" and not isinstance(raw, Mapping):
-            continue
         if isinstance(raw, bool):
             continue
         frozen = _freeze_pagination_value(raw)
@@ -332,14 +329,13 @@ class _ModelPaginationGuard:
                     "Model discovery pagination repeated a cursor"
                 )
             self._seen_cursors.add(cursor)
-
-        if normalized_ids:
+        elif normalized_ids:
             if normalized_ids in self._seen_page_identities:
                 raise _MalformedModelCatalogError(
                     "Model discovery pagination repeated a page"
                 )
             self._seen_page_identities.add(normalized_ids)
-        elif cursor is None:
+        else:
             if self._seen_empty_without_cursor:
                 raise _MalformedModelCatalogError(
                     "Model discovery pagination did not advance"
@@ -2053,7 +2049,9 @@ class ChatCompletionsProvider:
                     while True:
                         data = getattr(page, "data", None)
                         if not isinstance(data, list):
-                            break
+                            raise _MalformedModelCatalogError(
+                                "Model discovery response requires a data list"
+                            )
                         page_ids: list[str] = []
                         for item in data:
                             item_id = getattr(item, "id", None)
