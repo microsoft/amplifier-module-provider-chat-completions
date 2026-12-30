@@ -177,6 +177,178 @@ def _positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+# Maximum number of /v1/models pages consumed in a single discovery or metadata
+# probe pass before rejecting pagination as non-terminating.
+MAX_MODEL_DISCOVERY_PAGES = 100
+
+_OPENAI_UNSET_TYPES: tuple[type[Any], ...] = tuple(
+    t
+    for name in ("NotGiven", "Omit")
+    if isinstance(t := getattr(openai, name, None), type)
+)
+
+_PAGE_CURSOR_ATTRS: tuple[str, ...] = (
+    "next_cursor",
+    "cursor",
+    "next_page_token",
+    "page_token",
+    "after",
+    "last_id",
+    "next_page",
+    "next_page_url",
+    "params",
+)
+
+
+class _MalformedModelCatalogError(ValueError):
+    """Sanitized non-retryable error for malformed or non-advancing model catalogs."""
+
+
+def _is_unset_sentinel(value: Any) -> bool:
+    return value is None or (
+        bool(_OPENAI_UNSET_TYPES) and isinstance(value, _OPENAI_UNSET_TYPES)
+    )
+
+
+def _freeze_pagination_value(value: Any) -> Any:
+    """Normalize concrete pagination metadata into a hashable key, or None if absent."""
+    if _is_unset_sentinel(value):
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return None if math.isnan(value) else value
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    if isinstance(value, bytes):
+        return value if value else None
+    if type(value).__module__.startswith("httpx") and type(value).__name__ == "URL":
+        url_str = str(value).strip()
+        return url_str if url_str else None
+    if isinstance(value, Mapping):
+        items: list[tuple[str, Any]] = []
+        for raw_key, raw_val in value.items():
+            frozen_val = _freeze_pagination_value(raw_val)
+            if frozen_val is not None:
+                items.append((str(raw_key), frozen_val))
+        if not items:
+            return None
+        items.sort(key=lambda pair: pair[0])
+        return tuple(items)
+    if isinstance(value, (list, tuple)):
+        frozen_items = tuple(
+            frozen
+            for item in value
+            if (frozen := _freeze_pagination_value(item)) is not None
+        )
+        return frozen_items if frozen_items else None
+    return None
+
+
+def _freeze_page_info(info: Any) -> Any:
+    """Normalize an OpenAI PageInfo (or custom next_page_info return value)."""
+    if _is_unset_sentinel(info):
+        return None
+    direct = _freeze_pagination_value(info)
+    if direct is not None:
+        return direct
+    parts: list[tuple[str, Any]] = []
+    for field in ("url", "params", "json"):
+        if hasattr(info, field):
+            raw = getattr(info, field)
+            if callable(raw):
+                continue
+            frozen = _freeze_pagination_value(raw)
+            if frozen is not None:
+                parts.append((field, frozen))
+    return tuple(parts) if parts else None
+
+
+def _extract_page_cursor(page: Any) -> Any:
+    """Extract a stable, hashable cursor/next-page token from a page, if exposed."""
+    next_page_info_fn = getattr(page, "next_page_info", None)
+    if callable(next_page_info_fn):
+        frozen_info = _freeze_page_info(next_page_info_fn())
+        if frozen_info is not None:
+            return ("next_page_info", frozen_info)
+
+    for attr in _PAGE_CURSOR_ATTRS:
+        if not hasattr(page, attr):
+            continue
+        raw = getattr(page, attr)
+        if callable(raw):
+            continue
+        if attr == "params" and not isinstance(raw, Mapping):
+            continue
+        if isinstance(raw, bool):
+            continue
+        frozen = _freeze_pagination_value(raw)
+        if frozen is not None:
+            return (attr, frozen)
+
+    return None
+
+
+class _ModelPaginationGuard:
+    """Enforce bounded, forward-progressing pagination over /v1/models pages."""
+
+    def __init__(self, max_pages: int = MAX_MODEL_DISCOVERY_PAGES) -> None:
+        self._max_pages = max_pages
+        self._pages_seen = 0
+        self._seen_cursors: set[Any] = set()
+        self._seen_page_identities: set[tuple[str, ...]] = set()
+        self._seen_empty_without_cursor = False
+
+    def record_page_and_check_next(
+        self, page: Any, normalized_ids: tuple[str, ...]
+    ) -> bool:
+        """Record the current page and validate forward progress before advancing.
+
+        Returns True when the caller should advance via ``await page.get_next_page()``,
+        or False when pagination has ended cleanly.
+        """
+        self._pages_seen += 1
+        has_next_fn = getattr(page, "has_next_page", None)
+        if not callable(has_next_fn) or not has_next_fn():
+            return False
+
+        if not callable(getattr(page, "get_next_page", None)):
+            raise _MalformedModelCatalogError(
+                "Model discovery pagination missing get_next_page"
+            )
+
+        if self._pages_seen >= self._max_pages:
+            raise _MalformedModelCatalogError(
+                "Model discovery pagination exceeded maximum page limit"
+            )
+
+        cursor = _extract_page_cursor(page)
+        if cursor is not None:
+            if cursor in self._seen_cursors:
+                raise _MalformedModelCatalogError(
+                    "Model discovery pagination repeated a cursor"
+                )
+            self._seen_cursors.add(cursor)
+
+        if normalized_ids:
+            if normalized_ids in self._seen_page_identities:
+                raise _MalformedModelCatalogError(
+                    "Model discovery pagination repeated a page"
+                )
+            self._seen_page_identities.add(normalized_ids)
+        elif cursor is None:
+            if self._seen_empty_without_cursor:
+                raise _MalformedModelCatalogError(
+                    "Model discovery pagination did not advance"
+                )
+            self._seen_empty_without_cursor = True
+
+        return True
+
+
 _REASONING_EFFORT_VALUE_CODES: frozenset[str] = frozenset(
     {
         "unsupported_value",
@@ -1713,17 +1885,32 @@ class ChatCompletionsProvider:
             try:
                 page = await self.client.models.list()
                 models: list[tuple[ModelInfo, dict[str, Any]]] = []
+                guard = _ModelPaginationGuard()
                 while True:
-                    if not isinstance(page.data, list):
-                        raise ValueError("Model discovery response requires a data list")
-                    for model in page.data:
-                        if not isinstance(model.id, str) or not model.id.strip():
-                            raise ValueError("Model discovery requires non-empty string IDs")
+                    data = getattr(page, "data", None)
+                    if not isinstance(data, list):
+                        raise _MalformedModelCatalogError(
+                            "Model discovery response requires a data list"
+                        )
+                    page_ids: list[str] = []
+                    for model in data:
+                        model_id = getattr(model, "id", None)
+                        if not isinstance(model_id, str) or not model_id.strip():
+                            raise _MalformedModelCatalogError(
+                                "Model discovery requires non-empty string IDs"
+                            )
+                        page_ids.append(model_id.strip())
                         meta = _extract_model_metadata(model)
-                        models.append((self._model_info(model.id, meta), meta))
-                    if not hasattr(page, "has_next_page") or not page.has_next_page():
+                        models.append((self._model_info(model_id, meta), meta))
+                    if not guard.record_page_and_check_next(page, tuple(page_ids)):
                         return models
                     page = await page.get_next_page()
+            except _MalformedModelCatalogError:
+                raise KernelLLMError(
+                    "Endpoint model listing failed",
+                    provider=self.name,
+                    retryable=False,
+                ) from None
             except Exception as exc:
                 translated = self._translate_error(exc)
                 # SDK error bodies can contain credentials or endpoint details.
@@ -1861,24 +2048,29 @@ class ChatCompletionsProvider:
             try:
                 async with asyncio.timeout(probe_timeout):
                     page = await self.client.models.list()
+                    guard = _ModelPaginationGuard()
+                    discovered: dict[str, dict[str, Any]] = {}
                     while True:
                         data = getattr(page, "data", None)
                         if not isinstance(data, list):
                             break
+                        page_ids: list[str] = []
                         for item in data:
                             item_id = getattr(item, "id", None)
                             if not isinstance(item_id, str) or not item_id.strip():
                                 continue
+                            page_ids.append(item_id.strip())
                             meta = _extract_model_metadata(item)
                             if (
                                 meta["context_window"]
                                 or meta["max_output_tokens"]
                                 or meta["capabilities"]
                             ):
-                                self._endpoint_model_metadata[item_id] = meta
-                        if not hasattr(page, "has_next_page") or not page.has_next_page():
+                                discovered[item_id] = meta
+                        if not guard.record_page_and_check_next(page, tuple(page_ids)):
                             break
                         page = await page.get_next_page()
+                    self._endpoint_model_metadata.update(discovered)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
